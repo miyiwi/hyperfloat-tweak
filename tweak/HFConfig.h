@@ -17,8 +17,16 @@ extern const CGFloat HFResizeHandleSize;   ///< visual arc bounding box
 extern const CGFloat HFResizeHitOutset;    ///< extra hit slop around the arc
 extern const CGFloat HFResizeArcRadius;
 extern const CGFloat HFResizeArcLineWidth;
+extern const CGFloat HFResizeArcOutset;      ///< gap between the arc and the rounded corner
+extern const CGFloat HFResizeArcCornerInset; ///< assumed corner radius of the card
+extern const CGFloat HFResizeArcPadding;     ///< transparent padding (hot zone) around the arc
+#define HF_RESIZE_ARC_PAD 14.0
 extern const CGFloat HFResizeMinWindowW;
 extern const CGFloat HFResizeMinWindowH;
+
+/// View tags used by the menu overlay inside the chrome window.
+#define HF_MENU_PANEL_TAG ((NSInteger)0x48464D01)
+#define HF_MENU_SHADE_TAG ((NSInteger)0x48464D03)
 
 /// --- shadow ---
 extern const CGFloat HFShadowOpacity;
