@@ -21,6 +21,7 @@ extern void HFInstallCrashHandler(void);
 @property (nonatomic, weak) id actionTarget;
 @property (nonatomic, assign) BOOL visible;
 @property (nonatomic, assign) BOOL logged;
+@property (nonatomic, assign) BOOL hookedSet;
 @end
 @implementation HFEntry
 @end
@@ -28,6 +29,58 @@ extern void HFInstallCrashHandler(void);
 static HFChromeWindow *gChrome;
 static NSMutableArray<HFEntry *> *gEntries;
 static BOOL gDumped;
+static int gTreeDumps, gHudSets, gPVSets;
+static CFAbsoluteTime gStartTime;
+
+/// Dump live windows + all entries' hudView/model.presentationView state once.
+static void HFDumpState(const char *why);
+
+static void HFRefreshAll(void);
+
+static void hf_afterSetHudView(id self, SEL _cmd, id v) {
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, v);
+    HFLog(@"setHudView %@", [v isKindOfClass:UIView.class] ? NSStringFromClass([v class]) : @"nil");
+    HFRefreshAll();
+    HFDumpState("setHudView");
+}
+
+static void hf_afterSetPV(id self, SEL _cmd, id v) {
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, v);
+    HFLog(@"setPresentationView %@", [v isKindOfClass:UIView.class] ? NSStringFromClass([v class]) : @"nil");
+    HFRefreshAll();
+    HFDumpState("setPV");
+}
+
+static void hf_afterSetAppModel(id self, SEL _cmd, id m) {
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, m);
+    HFLog(@"setAppModel %@", [m isKindOfClass:NSObject.class] ? NSStringFromClass([m class]) : @"nil");
+    HFRefreshAll();
+    HFDumpState("setAppModel");
+}
+
+static void hf_beforeCreatConstraints(id self, SEL _cmd) {
+    HFLog(@"creatConstraints enter");
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL))o)(self, _cmd);
+    HFDumpState("creatConstraints");
+}
+
+static void hf_showAnimation(id self, SEL _cmd, id completion) {
+    HFLog(@"group showAnimation");
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, completion);
+    HFDumpState("showAnimation");
+}
+
+static void hf_dismissAnimation(id self, SEL _cmd, id completion) {
+    HFLog(@"group dismissAnimation");
+    IMP o = HFOrig(self, _cmd);
+    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, completion);
+    HFDumpState("dismissAnimation");
+}
 
 typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
 static HFHookRec gHooks[48];
@@ -157,6 +210,39 @@ static HFEntry *HFEntryForHud(UIViewController *hud) {
     return e;
 }
 
+static void HFDumpState(const char *why) {
+    if (gTreeDumps >= 6) return;
+    gTreeDumps++;
+    HFLog(@"DUMP#%d %s", gTreeDumps, why);
+    int n = 0;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if ([w isKindOfClass:HFChromeWindow.class]) continue;
+        if (n++ > 4) break;
+        HFLog(@" w %@ lv=%.0f f=%.0f,%.0f %.0fx%.0f", NSStringFromClass(w.class), w.windowLevel, w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height);
+        int k = 0;
+        for (UIView *s in w.subviews) {
+            CGRect r = HFScreenRect(s);
+            HFLog(@"   - %@ f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f %.0fx%.0f", NSStringFromClass(s.class), s.frame.origin.x, s.frame.origin.y, s.frame.size.width, s.frame.size.height, r.origin.x, r.origin.y, r.size.width, r.size.height);
+            if (++k >= 12) break;
+        }
+    }
+    for (HFEntry *e in gEntries) {
+        UIViewController *hud = e.hud;
+        if (!hud) continue;
+        UIView *hv = HFVal(hud, @"hudView");
+        id model = HFVal(hud, @"appModel");
+        id pv = model ? HFVal(model, @"presentationView") : nil;
+        HFLog(@" e %p hv=%p(%@) m=%p pv=%p(%@)", hud, hv, [hv isKindOfClass:UIView.class] ? NSStringFromClass([hv class]) : @"-", model, pv, [pv isKindOfClass:UIView.class] ? NSStringFromClass([pv class]) : @"-");
+        if ([hv isKindOfClass:UIView.class] && [pv isKindOfClass:UIView.class]) {
+            UIView *h = hv, *p = pv;
+            CGRect hr = HFScreenRect(h), pr = HFScreenRect(p);
+            HFLog(@"    hv scr=%.0f,%.0f %.0fx%.0f tr=%@ a=%.2f hid=%d sup=%@", hr.origin.x, hr.origin.y, hr.size.width, hr.size.height, NSStringFromCGAffineTransform(h.transform), h.alpha, h.hidden, NSStringFromClass(h.superview.class));
+            HFLog(@"    pv scr=%.0f,%.0f %.0fx%.0f tr=%@ a=%.2f hid=%d sup=%@", pr.origin.x, pr.origin.y, pr.size.width, pr.size.height, NSStringFromCGAffineTransform(p.transform), p.alpha, p.hidden, NSStringFromClass(p.superview.class));
+        }
+        if (e.bar) HFLog(@"    bar f=%.0f,%.0f %.0fx%.0f hid=%d", e.bar.frame.origin.x, e.bar.frame.origin.y, e.bar.frame.size.width, e.bar.frame.size.height, e.bar.hidden);
+    }
+}
+
 static void HFCollectShown(UIView *v, int depth, UIView **best, CGFloat *bestArea) {
     if (!v || depth > 3) return;
     if (HFIsShown(v)) {
@@ -221,17 +307,23 @@ static void HFRefreshEntry(HFEntry *e) {
         e.corner.userInteractionEnabled = YES;
         [e.bar layoutForCardRect:rect];
         [e.corner layoutForCardRect:rect];
-        if (!e.visible) {
+        static const char *lastAnchorCls = NULL;
+        const char *clsNow = class_getName([anchor class]);
+        if (!e.visible || lastAnchorCls != clsNow) {
             HFApplyShadow(anchor);
             HFLog(@"SHOW %@ r=%.0f,%.0f %.0fx%.0f", NSStringFromClass(anchor.class), rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
             HFLog(@"  pill=%.0f,%.0f %.0fx%.0f arc=%.0f,%.0f %.0fx%.0f", e.bar.frame.origin.x, e.bar.frame.origin.y, e.bar.frame.size.width, e.bar.frame.size.height, e.corner.frame.origin.x, e.corner.frame.origin.y, e.corner.frame.size.width, e.corner.frame.size.height);
+            if (!e.visible) {
+                HFLog(@"  anchor=%@ f=%.0f,%.0f %.0fx%.0f tr=%@ a=%.2f", NSStringFromClass(anchor.class), anchor.frame.origin.x, anchor.frame.origin.y, anchor.frame.size.width, anchor.frame.size.height, NSStringFromCGAffineTransform(anchor.transform), anchor.alpha);
+            }
+            lastAnchorCls = clsNow;
         }
         e.visible = YES;
     } else {
         if (e.bar) { e.bar.hidden = YES; [e.bar dismissMenu]; }
         if (e.corner) { e.corner.hidden = YES; e.corner.userInteractionEnabled = NO; }
         if (e.visible) {
-            HFLog(@"HIDE");
+            HFLog(@"HIDE %@", NSStringFromClass(anchor.class));
             e.visible = NO;
         }
     }
@@ -316,6 +408,8 @@ __attribute__((constructor)) static void HFInit(void) {
         if (!insideHost) return;
 
         Class hud = NSClassFromString(@"HudViewController");
+        Class grp = NSClassFromString(@"ApplicationGroupHudViewController");
+        Class modelCls = NSClassFromString(@"ApplicationModel");
         if (hud) {
             HFHook(hud, "viewDidAppear:", (IMP)hf_viewDidAppear);
             HFHook(hud, "viewDidLayoutSubviews", (IMP)hf_layoutSubviews);
@@ -324,11 +418,22 @@ __attribute__((constructor)) static void HFInit(void) {
             HFHook(hud, "updateAppTouchViewFor:", (IMP)hf_updateAppTouchViewFor);
             HFHook(hud, "minus:", (IMP)hf_minus);
             HFHook(hud, "close:", (IMP)hf_close);
+            HFHook(hud, "setHudView:", (IMP)hf_afterSetHudView);
+            HFHook(hud, "setAppModel:", (IMP)hf_afterSetAppModel);
+        }
+        if (grp) {
+            HFHook(grp, "creatConstraints", (IMP)hf_beforeCreatConstraints);
+            HFHook(grp, "showAnimationForCompletion:", (IMP)hf_showAnimation);
+            HFHook(grp, "dismissAnimationForCompletion:", (IMP)hf_dismissAnimation);
+        }
+        if (modelCls) {
+            HFHook(modelCls, "setPresentationView:", (IMP)hf_afterSetPV);
         }
         HFLogOverlaySetup();
-        HFLog(@"hooks=%d hud=%d", gHookCount, hud != nil);
+        HFLog(@"hooks=%d hud=%d grp=%d model=%d", gHookCount, hud != nil, grp != nil, modelCls != nil);
         static NSTimer *timer;
         timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) { HFRefreshAll(); }];
         [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+        gStartTime = CFAbsoluteTimeGetCurrent();
     });
 }
