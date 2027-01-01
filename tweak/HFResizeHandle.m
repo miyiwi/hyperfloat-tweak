@@ -137,10 +137,11 @@
     b.size = CGSizeMake(newScreenW * sx, newScreenH * sy);
     // Keep the top-right corner fixed: bottom-left in card coords is the anchor.
     card.bounds = b;
-    // Recompute the centre so that the screen rect's bottom-left stays fixed.
-    CGFloat blX = _startCardScreenRect.origin.x;
-    CGFloat blY = CGRectGetMaxY(_startCardScreenRect);
-    CGPoint newScreenCentre = CGPointMake(blX + newScreenW / 2.0, blY - newScreenH / 2.0);
+    // Keep the opposite (top-right) corner fixed on screen: the left edge
+    // follows the finger horizontally, the bottom edge follows it vertically.
+    CGFloat right = CGRectGetMaxX(_startCardScreenRect);
+    CGFloat top = _startCardScreenRect.origin.y;
+    CGPoint newScreenCentre = CGPointMake(right - newScreenW / 2.0, top + newScreenH / 2.0);
     UIView *parent = card.superview;
     if (parent) card.center = [parent convertPoint:newScreenCentre fromView:nil];
 
