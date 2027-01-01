@@ -4,30 +4,31 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+static const NSInteger kHFMenuPanelTag = 0x48464D01;
+static const NSInteger kHFMenuShadeTag = 0x48464D03;
+
+/// Convert a point from the given window's coordinate space to screen space.
+static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
+    return [win convertPoint:p toWindow:nil];
+}
+
 @implementation HFTopBar {
     __weak UIWindow *_hostWindow;
-    UIView *_pillView;
     UIPanGestureRecognizer *_pan;
     UITapGestureRecognizer *_tap;
-    CGPoint _startCenter;
-    CGPoint _startPoint;
+    CGPoint _grabCenter;      ///< window center before the drag, screen space
+    CGPoint _panStartScreen;  ///< finger position before the drag, screen space
     BOOL _menuOpen;
 }
 
 - (instancetype)initWithHostWindow:(UIWindow *)window {
     if ((self = [super initWithFrame:CGRectZero])) {
         _hostWindow = window;
-        self.backgroundColor = UIColor.clearColor;
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:HFBarAlpha];
+        self.layer.cornerRadius = HFBarHeight / 2.0;
+        self.layer.masksToBounds = YES;
         self.userInteractionEnabled = YES;
         self.accessibilityLabel = @"HyperFloat top bar";
-
-        // Visible capsule; the enlarged transparent view around it is the hot zone.
-        _pillView = [[UIView alloc] initWithFrame:CGRectZero];
-        _pillView.userInteractionEnabled = NO;
-        _pillView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:HFBarAlpha];
-        _pillView.layer.cornerRadius = HFBarHeight / 2.0;
-        _pillView.layer.masksToBounds = YES;
-        [self addSubview:_pillView];
 
         _pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         _pan.maximumNumberOfTouches = 1;
@@ -42,39 +43,58 @@
     return self;
 }
 
-- (void)layoutForCardRect:(CGRect)cardRect {
-    CGFloat w = cardRect.size.width;
-    if (w < 1.0) return;
-    CGFloat pillW = MAX(HFBarMinWidth, w * HFBarWidthFraction);
-    pillW = MIN(pillW, MAX(HFBarMinWidth, w - 24.0));
-    CGFloat hitW = MIN(w, pillW + 2.0 * HFBarHitOutsetX);
-    CGFloat hitH = HFBarHitMinHeight;
-    CGFloat x = cardRect.origin.x + (w - hitW) / 2.0;
-    // Hit area starts at the card's top edge and extends downward into the card.
-    self.frame = CGRectMake(x, cardRect.origin.y, hitW, hitH);
-    _pillView.frame = CGRectMake((hitW - pillW) / 2.0, HFBarTopInset, pillW, HFBarHeight);
-    _pillView.layer.cornerRadius = HFBarHeight / 2.0;
-    [self.superview bringSubviewToFront:self];
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (object == _hostWindow && [keyPath isEqualToString:@"bounds"]) {
+        [self layoutForWindowBounds:_hostWindow.bounds];
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
 }
 
+- (void)layoutForWindowBounds:(CGRect)bounds {
+    CGFloat w = bounds.size.width;
+    CGFloat pillW = MAX(HFBarMinWidth, w * HFBarWidthFraction);
+    pillW = MIN(pillW, MAX(HFBarMinWidth, w - 24.0));
+    CGFloat x = bounds.origin.x + (w - pillW) / 2.0;
+    CGFloat y = bounds.origin.y + HFBarTopInset;
+    self.frame = CGRectMake(x, y, pillW, HFBarHeight);
+    self.layer.cornerRadius = HFBarHeight / 2.0;
+}
+
+/// The touch target is much larger than the visible pill: padded
+/// horizontally and vertically so it is easy to grab without looking.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat extraH = MAX(0.0, (HFBarHitMinHeight - self.bounds.size.height) / 2.0);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -HFBarHitOutsetX, -extraH), point);
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) return nil;
+    return [self pointInside:point withEvent:event] ? self : nil;
+}
+
+#pragma mark - Drag
+
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    UIView *target = self.hostView;
-    UIView *parent = target.superview;
-    if (!target || !parent) return;
-    // Touches land on the chrome window, so work in that window's space.
-    UIView *chrome = self.superview;
+    UIWindow *win = _hostWindow;
+    if (!win) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
-        _startCenter = target.center;
-        _startPoint = [pan locationInView:chrome];
-        HFLog(@"HBAR drag start center=%.0f,%.0f", _startCenter.x, _startCenter.y);
+        _grabCenter = win.center;
+        _panStartScreen = HFConvertToScreen(win, [pan locationInView:win]);
+        [self.superview bringSubviewToFront:self];
     } else if (pan.state == UIGestureRecognizerStateChanged) {
-        CGPoint now = [pan locationInView:chrome];
-        CGPoint inParent = [chrome convertPoint:now toView:parent];
-        CGPoint startInParent = [chrome convertPoint:_startPoint toView:parent];
-        target.center = CGPointMake(_startCenter.x + (inParent.x - startInParent.x),
-                                    _startCenter.y + (inParent.y - startInParent.y));
+        // Screen-space delta, so moving the window does not alter the input.
+        CGPoint now = HFConvertToScreen(win, [pan locationInView:win]);
+        CGPoint c = CGPointMake(_grabCenter.x + (now.x - _panStartScreen.x),
+                                _grabCenter.y + (now.y - _panStartScreen.y));
+        CGFloat halfBar = MAX(HFBarMinWidth / 2.0, win.bounds.size.width * HFBarWidthFraction / 2.0);
+        CGRect host = win.superview ? win.superview.bounds : UIScreen.mainScreen.bounds;
+        c.x = MAX(host.origin.x + halfBar, MIN(CGRectGetMaxX(host) - halfBar, c.x));
+        c.y = MAX(host.origin.y + HFBarTopInset + HFBarHeight, MIN(CGRectGetMaxY(host), c.y));
+        win.center = c;
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        HFLog(@"HBAR drag end center=%.0f,%.0f", target.center.x, target.center.y);
+        HFLog(@"HBAR drag end win.center=%.0f,%.0f win.frame=%@", win.center.x, win.center.y, NSStringFromCGRect(win.frame));
+        [self layoutForWindowBounds:win.bounds];
     }
 }
 
@@ -91,56 +111,75 @@
     for (UIResponder *r = start; r; r = r.nextResponder) {
         if ([r respondsToSelector:selector]) return r;
     }
+    // Also try the hosted root controller, if any.
+    UIViewController *root = _hostWindow.rootViewController;
+    if ([root respondsToSelector:selector]) return root;
     return nil;
 }
 
 - (void)menuTapped:(UIButton *)sender {
     NSString *title = [sender titleForState:UIControlStateNormal] ?: @"";
-    HFLog(@"menu tapped: %@", title);
+    HFLog(@"[HF] menu tapped: %@", title);
     [self dismissMenu];
-    if ([title isEqualToString:@"全屏"]) {
-        HFLog(@"fullscreen: still to be wired");
-        return;
-    }
-    SEL sel = [title isEqualToString:@"关闭"] ? NSSelectorFromString(@"close:") : NSSelectorFromString(@"minus:");
-    id target = [self firstResponderRespondingTo:sel];
-    if (target) {
+    if ([title isEqualToString:@"关闭"]) {
+        id target = [self firstResponderRespondingTo:NSSelectorFromString(@"close:")];
+        HFLog(@"[HF] close target=%@", NSStringFromClass([target class]));
+        if (target) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-        [target performSelector:sel withObject:nil];
+            [target performSelector:NSSelectorFromString(@"close:") withObject:nil];
 #pragma clang diagnostic pop
+        }
+    } else if ([title isEqualToString:@"最小化"]) {
+        id target = [self firstResponderRespondingTo:NSSelectorFromString(@"minus:")];
+        HFLog(@"[HF] minus target=%@", NSStringFromClass([target class]));
+        if (target) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+            [target performSelector:NSSelectorFromString(@"minus:") withObject:nil];
+#pragma clang diagnostic pop
+        }
+    } else if ([title isEqualToString:@"全屏"]) {
+        HFLog(@"[HF] fullscreen: selector not located in v0.1");
+        // TODO(v0.2): call the verified maximize/full-screen implementation.
     }
 }
 
-- (void)outsideTapped:(UITapGestureRecognizer *)g { [self dismissMenu]; }
+- (void)outsideTapped:(UITapGestureRecognizer *)g {
+    [self dismissMenu];
+}
 
 - (void)showMenu {
-    UIView *chrome = self.superview;
-    if (!chrome) return;
+    UIWindow *win = _hostWindow;
+    if (!win) return;
     [self dismissMenu];
     _menuOpen = YES;
 
-    // Tapping outside only closes the menu; it must not reach the hosted app.
-    UIView *shade = [[UIView alloc] initWithFrame:chrome.bounds];
-    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
-    shade.tag = HF_MENU_SHADE_TAG;
-    shade.userInteractionEnabled = YES;
-    [shade addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(outsideTapped:)]];
-    [chrome addSubview:shade];
+    UIView *shade = [[UIView alloc] initWithFrame:win.bounds];
+    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.16];
+    shade.tag = kHFMenuShadeTag;
+    UITapGestureRecognizer *outside = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(outsideTapped:)];
+    [shade addGestureRecognizer:outside];
+    [win addSubview:shade];
 
-    const CGFloat menuW = 96.0, rowH = 32.0, gap = 4.0, pad = 4.0;
+    const CGFloat menuW = 92.0;
+    const CGFloat rowH = 30.0;
+    const CGFloat gap = 4.0;
+    const CGFloat pad = 4.0;
     NSArray<NSString *> *titles = @[@"关闭", @"最小化", @"全屏"];
+
     UIView *panel = [[UIView alloc] initWithFrame:CGRectZero];
-    panel.tag = HF_MENU_PANEL_TAG;
-    panel.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.94];
-    panel.layer.cornerRadius = 11;
+    panel.tag = kHFMenuPanelTag;
+    panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+    panel.layer.cornerRadius = 10;
     panel.layer.masksToBounds = YES;
+
     CGFloat y = pad;
     for (NSString *title in titles) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         [b setTitle:title forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
         b.frame = CGRectMake(pad, y, menuW - pad * 2.0, rowH);
         b.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [b addTarget:self action:@selector(menuTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -148,28 +187,21 @@
         y += rowH + gap;
     }
     CGFloat panelH = y - gap + pad;
-    // The pill sits just below the card's top edge; the menu drops under the pill.
-    CGFloat px = self.center.x - menuW / 2.0;
-    px = MAX(6.0, MIN(px, chrome.bounds.size.width - menuW - 6.0));
-    CGFloat py = CGRectGetMaxY(self.frame);
-    py = MIN(py, chrome.bounds.size.height - panelH - 6.0);
-    panel.frame = CGRectMake(px, py, menuW, panelH);
-    [chrome addSubview:panel];
-    [chrome bringSubviewToFront:self];
+    CGFloat x = win.bounds.origin.x + (win.bounds.size.width - menuW) / 2.0;
+    x = MAX(win.bounds.origin.x + 6.0, x);
+    CGFloat top = win.bounds.origin.y + HFBarTopInset + HFBarHeight + 6.0;
+    panel.frame = CGRectMake(x, top, menuW, panelH);
+    [win addSubview:panel];
+    [win bringSubviewToFront:self];
 }
 
 - (void)dismissMenu {
     _menuOpen = NO;
-    UIView *chrome = self.superview;
-    if (!chrome) return;
-    for (UIView *v in [chrome.subviews copy]) {
-        if (v.tag == HF_MENU_PANEL_TAG || v.tag == HF_MENU_SHADE_TAG) [v removeFromSuperview];
+    UIWindow *win = _hostWindow;
+    if (!win) return;
+    for (UIView *v in [win.subviews copy]) {
+        if (v.tag == kHFMenuPanelTag || v.tag == kHFMenuShadeTag) [v removeFromSuperview];
     }
-}
-
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) return nil;
-    return [super hitTest:point withEvent:event];
 }
 
 @end
