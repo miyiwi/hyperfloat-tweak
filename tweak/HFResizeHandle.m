@@ -87,7 +87,10 @@
     _arcLayer.frame = self.bounds;
     _arcLayer.lineWidth = lw;
     _arcLayer.path = path.CGPath;
-    [self.superview bringSubviewToFront:self];
+    // Only reorder when we are not already on top: an unconditional
+    // bringSubviewToFront: inside layout dirties the host card every time.
+    UIView *sv = self.superview;
+    if (sv.subviews.lastObject != self) [sv bringSubviewToFront:self];
 }
 
 /// The whole padded box is the touch hot zone (larger than the tiny arc).
