@@ -5,7 +5,7 @@
 const CGFloat HFBarHeight = 5.0;
 const CGFloat HFBarWidthFraction = 0.25;
 const CGFloat HFBarMinWidth = 20.0;
-const CGFloat HFBarTopInset = 10.0;
+const CGFloat HFBarTopInset = 7.0;
 const CGFloat HFBarHitOutsetX = 14.0;
 const CGFloat HFBarHitMinHeight = 34.0;
 const CGFloat HFBarAlpha = 0.60;
@@ -15,8 +15,6 @@ const CGFloat HFResizeHandleSize = 30.0;
 const CGFloat HFResizeHitOutset = 14.0;
 const CGFloat HFResizeArcRadius = 20.0;
 const CGFloat HFResizeArcLineWidth = 3.0;
-const CGFloat HFResizeArcOutset = 4.0;
-const CGFloat HFResizeArcCornerInset = 10.0;
 const CGFloat HFResizeMinWindowW = 140.0;
 const CGFloat HFResizeMinWindowH = 160.0;
 
