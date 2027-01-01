@@ -135,7 +135,7 @@ static BOOL HFIsViewShown(UIView *v) {
 static void HFScanTree(UIView *v, int depth, int maxDepth, int *budget) {
     if (!v || depth > maxDepth || *budget <= 0) return;
     (*budget)--;
-    if (depth > 0 && depth <= 3) {
+    if (depth > 0 && depth <= 4) {
         NSString *cls = NSStringFromClass(v.class);
         BOOL interesting = [cls containsString:@"FB"] || [cls containsString:@"Scene"] || [cls containsString:@"Presentation"] || [cls containsString:@"Hud"] || [cls containsString:@"Host"] || v.subviews.count == 0;
         if (interesting) HFLog(@" tree %@", HFVDesc(v));
@@ -149,8 +149,9 @@ static void HFOneTimeTreeDump(void) {
     for (UIWindow *w in UIApplication.sharedApplication.windows) {
         if ([w isKindOfClass:HFChromeWindow.class]) continue;
         HFLog(@"win %@", HFVDesc(w));
-        int budget = 40;
-        HFScanTree(w, 1, 6, &budget);
+        if (w.subviews.count == 0) continue;
+        int budget = 60;
+        HFScanTree(w, 1, 8, &budget);
     }
 }
 
@@ -203,10 +204,10 @@ static void HFRefreshEntry(HFEntry *e) {
     if (model && !e.dumpedModel) {
         e.dumpedModel = YES;
         HFLog(@"MODEL %@ hud=%p", NSStringFromClass([model class]), hud);
-        HFLog(@" m.pv %@", HFVDesc(HFIvar(model, "_presentationView")));
+        id mpv = HFIvar(model, "_presentationView");
+        HFLog(@" m.pv %@", HFVDesc(mpv));
         HFLog(@" m.presenter %@", HFIvar(model, "_presenter") ? NSStringFromClass([HFIvar(model, "_presenter") class]) : @"nil");
         HFLog(@" m.hud %@", HFVDesc(HFIvar(model, "_hudViewController")));
-        HFLog(@" m.appHudViewSize %@", HFKV(model, @"appHudViewSize"));
     }
     // presentationView may be created after the model appears; read it live.
     UIView *pv = nil;
@@ -258,11 +259,20 @@ static void HFRefreshEntry(HFEntry *e) {
 
 static void HFRefreshAll(void) {
     if (!gEntries.count) return;
-    // Once the app has been up a moment, dump the host view tree to find the
-    // real floating-card view class in case presentationView never appears.
+    // Dump the host view tree only when a HUD has a bound model but no usable
+    // presentationView (i.e. when we actually need to locate the app surface),
+    // or as a last resort after 6 seconds. This keeps the overlay readable
+    // during normal operation.
     static CFAbsoluteTime t0;
     if (!t0) t0 = CFAbsoluteTimeGetCurrent();
-    if (!gTreeDumped && CFAbsoluteTimeGetCurrent() - t0 > 1.2) HFOneTimeTreeDump();
+    if (!gTreeDumped) {
+        BOOL need = NO;
+        for (HFEntry *e in gEntries) {
+            if (e.visible) { need = NO; break; }
+            if (e.model && !e.pv) need = YES;
+        }
+        if (need || CFAbsoluteTimeGetCurrent() - t0 > 6.0) HFOneTimeTreeDump();
+    }
     for (HFEntry *e in [gEntries copy]) {
         if (!e.hud) {
             if (e.bar) { [e.bar dismissMenu]; [e.bar removeFromSuperview]; }
