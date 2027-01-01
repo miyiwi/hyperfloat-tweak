@@ -15,6 +15,8 @@ const CGFloat HFResizeHandleSize = 30.0;
 const CGFloat HFResizeHitOutset = 14.0;
 const CGFloat HFResizeArcRadius = 20.0;
 const CGFloat HFResizeArcLineWidth = 3.0;
+const CGFloat HFResizeArcOutset = 12.0;
+const CGFloat HFResizeArcCornerInset = 10.0;
 const CGFloat HFResizeMinWindowW = 140.0;
 const CGFloat HFResizeMinWindowH = 160.0;
 
