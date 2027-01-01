@@ -4,21 +4,14 @@
 
 @implementation HFResizeCorner {
     CAShapeLayer *_arcLayer;
-    CGPoint _touchStart;      ///< screen-space touch at drag start
+    CGRect _startFrame;
+    CGPoint _touchStart;
     BOOL _dragging;
-    CGRect _cardRect;         ///< last known card rect in chrome coordinates
-    BOOL _cardVisible;
-    CGRect _startBounds;
-    CGPoint _startCenter;
-    CGFloat _startScreenW, _startScreenH;
-    CGRect _startRect;
 }
 
-@synthesize targetView = _targetView;
-
-- (instancetype)initWithTargetView:(UIView *)target {
+- (instancetype)initWithHostWindow:(UIWindow *)window {
     if ((self = [super initWithFrame:CGRectZero])) {
-        _targetView = target;
+        _hostWindow = window;
         self.backgroundColor = UIColor.clearColor;
         self.accessibilityLabel = @"HyperFloat resize corner";
         self.autoresizingMask = UIViewAutoresizingNone;
@@ -26,16 +19,13 @@
         _arcLayer = [[CAShapeLayer alloc] init];
         _arcLayer.fillColor = UIColor.clearColor.CGColor;
         _arcLayer.lineCap = kCALineCapRound;
-        _arcLayer.lineJoin = kCALineJoinRound;
         _arcLayer.lineWidth = HFResizeArcLineWidth;
         [self.layer addSublayer:_arcLayer];
-        [self updateAppearance];
 
         [self addTarget:self action:@selector(touchDown:event:) forControlEvents:UIControlEventTouchDown];
         [self addTarget:self action:@selector(touchDrag:event:) forControlEvents:UIControlEventTouchDragInside | UIControlEventTouchDragOutside | UIControlEventTouchDragEnter | UIControlEventTouchDragExit];
         [self addTarget:self action:@selector(touchUp:event:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
-        self.hidden = YES;
-        self.userInteractionEnabled = NO;
+        [self updateAppearance];
     }
     return self;
 }
@@ -49,121 +39,88 @@
     BOOL dark = NO;
     if (@available(iOS 13.0, *)) dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     UIColor *c = dark
-        ? [UIColor colorWithWhite:0.90 alpha:0.95]
-        : [UIColor colorWithWhite:0.36 alpha:0.82];
+        ? [UIColor colorWithWhite:0.86 alpha:0.90]
+        : [UIColor colorWithWhite:0.34 alpha:0.86];
     _arcLayer.strokeColor = c.CGColor;
 }
 
-- (void)setCardVisible:(BOOL)visible {
-    _cardVisible = visible;
-    self.hidden = !visible;
-    self.userInteractionEnabled = visible;
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (object == _hostWindow && [keyPath isEqualToString:@"bounds"]) {
+        [self layoutInHostBounds:_hostWindow.bounds];
+    } else {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+    }
 }
 
-- (void)layoutForCardRect:(CGRect)cardRect {
-    _cardRect = cardRect;
-    if (cardRect.size.width < 1.0 || cardRect.size.height < 1.0) return;
-
-    // HyperOS-style corner arc sitting just OUTSIDE the card's bottom-left
-    // rounded corner. The corner's centre of curvature is (x+inset, maxY-inset);
-    // the arc is concentric with the corner at radius (cornerInset + gap) and
-    // sweeps 180deg -> 90deg (decreasing angle): from the left of the centre,
-    // around the outside of the corner, down to below the centre. It bulges
-    // toward the bottom-left, hugging the exterior of the corner.
-    CGFloat inset = HFResizeArcCornerInset;
-    CGFloat gap = HFResizeArcOutset;
-    CGFloat r = inset + gap;
-    CGFloat lw = HFResizeArcLineWidth;
-    CGPoint center = CGPointMake(cardRect.origin.x + inset, CGRectGetMaxY(cardRect) - inset);
-
-    // Padded control frame around the arc's bounding box (bottom-left quadrant).
-    CGFloat pad = HF_RESIZE_ARC_PAD;
-    CGRect arcBounds = CGRectMake(center.x - r - lw * 0.5, center.y - lw * 0.5, r + lw, r + lw);
-    self.frame = CGRectInset(arcBounds, -pad, -pad);
-
-    CGFloat ox = self.frame.origin.x, oy = self.frame.origin.y;
-    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(center.x - ox, center.y - oy)
-                                                        radius:r startAngle:M_PI endAngle:M_PI_2 clockwise:NO];
+- (void)layoutInHostBounds:(CGRect)bounds {
+    // First layout happens before the view has its final size; skip until valid.
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) return;
+    CGFloat side = HFResizeHandleSize + HFResizeHitOutset * 2.0;
+    self.frame = CGRectMake(bounds.origin.x - HFResizeHitOutset * 0.4,
+                            bounds.origin.y + bounds.size.height - side + HFResizeHitOutset * 0.4,
+                            side, side);
+    // Quarter circle that hugs the bottom-left corner and bulges inward
+    // (from "up" to "right" around a centre just inside the corner).
+    CGFloat r = HFResizeArcRadius;
+    CGFloat pad = HFResizeHitOutset * 0.4 + 2.0;
+    CGPoint center = CGPointMake(pad, self.bounds.size.height - pad);
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:center radius:r startAngle:-M_PI_2 endAngle:0.0 clockwise:YES];
     _arcLayer.frame = self.bounds;
-    _arcLayer.lineWidth = lw;
     _arcLayer.path = path.CGPath;
 }
 
-/// Only the arc's small area is touchable, padded for a comfortable hot zone.
+/// Expand the touch target well beyond the tiny arc.
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    if (_cardRect.size.width < 1.0) return NO;
-    CGFloat lw = HFResizeArcLineWidth;
-    CGFloat r = HFResizeArcCornerInset + HFResizeArcOutset;
-    CGPoint center = CGPointMake(_cardRect.origin.x + HFResizeArcCornerInset, CGRectGetMaxY(_cardRect) - HFResizeArcCornerInset);
-    CGRect arcBox = CGRectMake(center.x - r - lw, center.y - lw, r + lw * 2.0, r + lw * 2.0);
-    CGRect local = CGRectOffset(arcBox, -self.frame.origin.x, -self.frame.origin.y);
-    return CGRectContainsPoint(CGRectInset(local, -HF_RESIZE_ARC_PAD, -HF_RESIZE_ARC_PAD), point);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -HFResizeHitOutset * 0.5, -HFResizeHitOutset * 0.5), point);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.hidden || self.alpha < 0.01 || !self.userInteractionEnabled) return nil;
+    if (self.hidden || self.alpha < 0.01) return nil;
     return [self pointInside:point withEvent:event] ? self : nil;
 }
 
-static CGFloat hf_minScreenW(void) { return HFResizeMinWindowW; }
-static CGFloat hf_minScreenH(void) { return HFResizeMinWindowH; }
-
 - (void)touchDown:(UIControl *)sender event:(UIEvent *)event {
-    UIView *target = _targetView;
-    if (!target) return;
+    UIWindow *win = _hostWindow;
+    if (!win) return;
     _dragging = YES;
-    _startBounds = target.bounds;
-    _startCenter = target.center;
-    _startRect = _cardRect;
-    _startScreenW = _cardRect.size.width;
-    _startScreenH = _cardRect.size.height;
+    _startFrame = win.frame;
+    if (_startFrame.size.width <= 0 || _startFrame.size.height <= 0) {
+        _startFrame = win.bounds;
+    }
     UITouch *t = event.allTouches.anyObject;
+    // Screen-space coordinates: the window is moved/resized while dragging,
+    // so any window-relative coordinates would feed back on us.
     _touchStart = t ? [t locationInView:nil] : CGPointZero;
-    HFLog(@"HFRES down %.0f,%.0f %.0fx%.0f", _cardRect.origin.x, _cardRect.origin.y, _startScreenW, _startScreenH);
-    _arcLayer.strokeColor = UIColor.systemBlueColor.CGColor;
+    HFLog(@"HFRES down host=%@ frame=%@", NSStringFromClass(win.class), NSStringFromCGRect(_startFrame));
+    if (@available(iOS 13.0, *)) {
+        _arcLayer.strokeColor = UIColor.systemBlueColor.CGColor;
+    }
 }
 
 - (void)touchDrag:(UIControl *)sender event:(UIEvent *)event {
     if (!_dragging) return;
-    UIView *target = _targetView;
-    if (!target) return;
+    UIWindow *win = _hostWindow;
+    if (!win) return;
     UITouch *t = event.allTouches.anyObject;
     if (!t) return;
     CGPoint p = [t locationInView:nil];
     CGFloat dx = p.x - _touchStart.x;
     CGFloat dy = p.y - _touchStart.y;
-    // Bottom-left corner stays put; the top-right follows the finger. Work in
-    // screen space then convert the delta to the target's own coordinate scale
-    // (the host scales hudView with a transform, so bounds != screen size).
-    CGFloat w0 = MAX(_startScreenW, 1.0), h0 = MAX(_startScreenH, 1.0);
-    CGFloat newScreenW = MAX(hf_minScreenW(), w0 - dx);
-    CGFloat newScreenH = MAX(hf_minScreenH(), h0 + dy);
-    CGFloat scaleX = _startBounds.size.width / w0;
-    CGFloat scaleY = _startBounds.size.height / h0;
-    CGFloat newBoundsW = newScreenW * scaleX;
-    CGFloat newBoundsH = newScreenH * scaleY;
-    CGRect b = target.bounds;
-    b.size = CGSizeMake(newBoundsW, newBoundsH);
-    target.bounds = b;
-    // Keep the top-right corner fixed on screen: recompute centre from the
-    // original bottom-left screen point plus half the new screen size.
-    CGFloat blX = _startRect.origin.x;
-    CGFloat blY = CGRectGetMaxY(_startRect);
-    CGPoint newCenter = CGPointMake(blX + newScreenW / 2.0, blY - newScreenH / 2.0);
-    UIView *parent = target.superview;
-    if (parent) {
-        CGPoint pc = [parent convertPoint:newCenter fromView:nil];
-        target.center = pc;
-    }
-    HFLog(@"HFRES move w=%.0f h=%.0f (b %.0fx%.0f)", newScreenW, newScreenH, newBoundsW, newBoundsH);
+    // Dragging the bottom-left corner down (+dy) or left (-dx) grows the window.
+    CGFloat newW = MAX(HFResizeMinWindowW, _startFrame.size.width - dx);
+    CGFloat newH = MAX(HFResizeMinWindowH, _startFrame.size.height + dy);
+    CGFloat newX = _startFrame.origin.x + (_startFrame.size.width - newW);
+    win.frame = CGRectMake(newX, _startFrame.origin.y, newW, newH);
+    [self layoutInHostBounds:win.bounds];
+    HFLog(@"HFRES move frame=%.0f,%.0f %.0fx%.0f", newX, _startFrame.origin.y, newW, newH);
 }
 
 - (void)touchUp:(UIControl *)sender event:(UIEvent *)event {
     if (!_dragging) return;
     _dragging = NO;
     [self updateAppearance];
-    UIView *target = _targetView;
-    HFLog(@"HFRES end bounds=%.0fx%.0f", target.bounds.size.width, target.bounds.size.height);
+    UIWindow *win = _hostWindow;
+    HFLog(@"HFRES end frame=%@", win ? NSStringFromCGRect(win.frame) : @"nil");
 }
 
 @end
