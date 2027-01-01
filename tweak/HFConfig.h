@@ -17,6 +17,8 @@ extern const CGFloat HFResizeHandleSize;   ///< visual arc bounding box
 extern const CGFloat HFResizeHitOutset;    ///< extra hit slop around the arc
 extern const CGFloat HFResizeArcRadius;
 extern const CGFloat HFResizeArcLineWidth;
+extern const CGFloat HFResizeArcOutset;       ///< transparent padding around arc (hot zone)
+extern const CGFloat HFResizeArcCornerInset;  ///< distance of the arc from the card edges
 extern const CGFloat HFResizeMinWindowW;
 extern const CGFloat HFResizeMinWindowH;
 
