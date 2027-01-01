@@ -16,7 +16,7 @@ SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 CC="xcrun clang"
 mkdir -p output build/obj
 
-SRCS="tweak/HFConfig.m tweak/HFLog.m tweak/HFTopBar.m tweak/HFResizeHandle.m tweak/HFChromeWindow.m tweak/HFBootstrap.m tweak/HFCrash.m"
+SRCS="tweak/HFConfig.m tweak/HFLog.m tweak/HFTopBar.m tweak/HFResizeHandle.m tweak/HFBootstrap.m tweak/HFCrash.m"
 
 OBJS=""
 for src in $SRCS; do
