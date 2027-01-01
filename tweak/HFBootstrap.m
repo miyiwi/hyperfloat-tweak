@@ -152,6 +152,7 @@ static void hf_attachHud(UIViewController *hud, id actionTarget) {
 /// window with Auto Layout / transforms) and keeps our controls on top of the
 /// hosted presentation view that the host may add later.
 static void hf_tick(void) {
+    @try {
     for (HFEntry *e in [gEntries copy]) {
         UIViewController *hud = e.hud;
         if (!hud) {
@@ -173,6 +174,9 @@ static void hf_tick(void) {
             [card bringSubviewToFront:e.corner];
         }
     }
+    } @catch (NSException *ex) {
+        NSLog(@"[HyperFloat] hf_tick exception: %@", ex);
+    }
 }
 
 #pragma mark - HudViewController hooks
@@ -180,32 +184,37 @@ static void hf_tick(void) {
 static void hf_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, BOOL))o)(self, _cmd, animated);
-    HFLogOverlaySetup();
-    hf_attachHud((UIViewController *)self, self);
+    // All chrome work is optional; never let an exception escape into the host.
+    @try {
+        HFLogOverlaySetup();
+        hf_attachHud((UIViewController *)self, self);
+    } @catch (NSException *e) {
+        NSLog(@"[HyperFloat] hf_viewDidAppear exception: %@", e);
+    }
 }
 
 static void hf_viewDidLayoutSubviews(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    hf_tick();
+    @try { hf_tick(); } @catch (NSException *e) { NSLog(@"[HyperFloat] tick exception: %@", e); }
 }
 
 static void hf_creatGestures(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    hf_attachHud((UIViewController *)self, self);
+    @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
 }
 
 static void hf_setHudView(id self, SEL _cmd, id v) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, v);
-    hf_attachHud((UIViewController *)self, self);
+    @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
 }
 
 static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, arg);
-    hf_attachHud((UIViewController *)self, self);
+    @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
 }
 
 static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
