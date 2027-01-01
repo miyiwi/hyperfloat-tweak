@@ -13,4 +13,6 @@
 - (instancetype)initWithHostWindow:(UIWindow *)window;
 /// `cardRect` is the card's rectangle in this view's superview coordinates.
 - (void)layoutForCardRect:(CGRect)cardRect;
+/// Close the action menu if open.
+- (void)dismissMenu;
 @end
