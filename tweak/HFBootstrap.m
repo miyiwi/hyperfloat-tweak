@@ -5,10 +5,15 @@
 #import "HFLog.h"
 #import "HFTopBar.h"
 #import "HFResizeHandle.h"
+#import "HFChromeWindow.h"
 
 extern void HFInstallCrashHandler(void);
 
-static char kHFChromeAttached;
+static HFChromeWindow *gChrome;
+static __weak UIView *gCard;       ///< the visual floating card used for geometry
+static __weak HFTopBar *gBar;
+static __weak HFResizeCorner *gCorner;
+static __weak UIViewController *gHud;
 
 typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
 static HFHookRec gHooks[48];
@@ -49,141 +54,219 @@ static IMP HFOrig(id obj, SEL sel) {
     return NULL;
 }
 
-#pragma mark - Chrome on the card view
+#pragma mark - Scene detection / logging
 
-static void HFLogViewTree(UIView *v, int depth, int maxDepth) {
-    if (!v || depth > maxDepth) return;
-    HFLog(@"[HF] %@ f=%.0f,%.0f %.0fx%.0f tag=%ld", NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, (long)v.tag);
-    for (UIView *s in v.subviews) {
-        if (depth + 1 <= maxDepth) HFLog(@"[HF]  %@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass(s.class), s.frame.origin.x, s.frame.origin.y, s.frame.size.width, s.frame.size.height);
+static UIWindow *HFHostWindow(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if ([w isKindOfClass:HFChromeWindow.class]) continue;
+        if (w.windowScene && !w.hidden) return w;
+    }
+    return nil;
+}
+
+static HFChromeWindow *HFEnsureChrome(void) {
+    if (gChrome) return gChrome;
+    UIWindow *host = HFHostWindow();
+    if (!host) { HFLog(@"no host window yet"); return nil; }
+    HFChromeWindow *cw = [[HFChromeWindow alloc] initWithWindowScene:host.windowScene];
+    cw.rootViewController = [[UIViewController alloc] init];
+    cw.rootViewController.view.backgroundColor = UIColor.clearColor;
+    cw.rootViewController.view.userInteractionEnabled = NO;
+    cw.backgroundColor = UIColor.clearColor;
+    cw.opaque = NO;
+    cw.hidden = NO;
+    cw.windowLevel = UIWindowLevelAlert + 10.0;
+    cw.frame = host.windowScene.coordinateSpace.bounds;
+    gChrome = cw;
+    HFLog(@"chrome win created level=%.0f size=%.0fx%.0f", cw.windowLevel, cw.frame.size.width, cw.frame.size.height);
+    return cw;
+}
+
+static void HFLogWindows(void) {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if ([w isKindOfClass:HFChromeWindow.class]) continue;
+        HFLog(@"win %@ lvl=%.0f f=%.0f,%.0f %.0fx%.0f hidden=%d alpha=%.1f root=%@", NSStringFromClass(w.class), w.windowLevel, w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height, w.isHidden, w.alpha, NSStringFromClass(w.rootViewController.class));
     }
 }
 
-static void HFAttachChromeToCard(UIView *card, id actionTarget, const char *who) {
+static void HFLogView(NSString *prefix, UIView *v) {
+    if (!v) { HFLog(@"%@ nil", prefix); return; }
+    CGRect s = [v convertRect:v.bounds toView:nil];
+    HFLog(@"%@ %@ f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f %.0fx%.0f hid=%d a=%.2f clip=%d", prefix, NSStringFromClass(v.class),
+          v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
+          s.origin.x, s.origin.y, s.size.width, s.size.height, v.hidden, v.alpha, v.clipsToBounds);
+}
+
+/// Pick the visually meaningful card view out of the HudViewController.
+static UIView *HFResolveCard(UIViewController *hud, BOOL log) {
+    NSArray<NSString *> *keys = @[@"hudView", @"appTouchView", @"effectView"];
+    UIView *best = nil;
+    for (NSString *k in keys) {
+        SEL getter = NSSelectorFromString(k);
+        if (![hud respondsToSelector:getter]) { if (log) HFLog(@"kvc %@: no getter", k); continue; }
+        UIView *v = nil;
+        @try { v = [hud performSelector:getter]; } @catch (NSException *e) { v = nil; }
+        if (![v isKindOfClass:UIView.class]) { if (log) HFLog(@"kvc %@: not a view", k); continue; }
+        if (log) HFLogView([NSString stringWithFormat:@"kvc %@", k], v);
+        if (!best) {
+            CGRect s = [v convertRect:v.bounds toView:nil];
+            if (s.size.width > 1 && s.size.height > 1) best = v;
+        }
+    }
+    if (!best) {
+        UIView *root = hud.view;
+        if (log) HFLogView(@"fallback hud.view", root);
+        best = root;
+    }
+    return best;
+}
+
+#pragma mark - Shadow
+
+static void HFApplyShadow(UIView *card) {
     if (!card) return;
-    if (objc_getAssociatedObject(card, &kHFChromeAttached)) return;
-    objc_setAssociatedObject(card, &kHFChromeAttached, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    HFTopBar *bar = [[HFTopBar alloc] initWithHostWindow:nil];
-    bar.actionTarget = actionTarget;
-    bar.hostView = card;
-    bar.tag = 0x48465442;
-    bar.userInteractionEnabled = YES;
-    [card addSubview:bar];
-
-    HFResizeCorner *corner = [[HFResizeCorner alloc] initWithTargetView:card];
-    corner.tag = 0x48464152;
-    [card addSubview:corner];
-
-    // Shadow on the card itself.
-    card.layer.shadowOpacity = HFShadowOpacity;
-    card.layer.shadowRadius = HFShadowRadius;
-    card.layer.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
-    card.layer.shadowColor = UIColor.blackColor.CGColor;
-    card.layer.masksToBounds = NO;
-
-    [bar layoutForWindowBounds:card.bounds];
-    [corner layoutInHostBounds:card.bounds];
-
-    HFLog(@"attach(%s) card=%@ f=%.0f,%.0f %.0fx%.0f win=%@", who, NSStringFromClass(card.class), card.frame.origin.x, card.frame.origin.y, card.frame.size.width, card.frame.size.height, NSStringFromClass(card.window.class));
+    // Put the shadow on the card's own layer with an explicit rounded path; if
+    // the card clips, also try its superview so something gets the depth.
+    CALayer *l = card.layer;
+    CGFloat radius = HFResizeArcCornerInset;
+    l.masksToBounds = NO;
+    l.shadowColor = UIColor.blackColor.CGColor;
+    l.shadowOpacity = HFShadowOpacity;
+    l.shadowRadius = HFShadowRadius;
+    l.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:radius];
+    l.shadowPath = p.CGPath;
+    UIView *sup = card.superview;
+    if (sup && sup != card.window) {
+        sup.layer.shadowOpacity = HFShadowOpacity;
+        sup.layer.shadowRadius = HFShadowRadius;
+        sup.layer.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
+        sup.layer.shadowColor = UIColor.blackColor.CGColor;
+        sup.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:sup.bounds cornerRadius:radius].CGPath;
+    }
 }
 
-static void HFSyncChrome(UIView *card) {
-    for (UIView *v in card.subviews) {
-        if ([v isKindOfClass:HFTopBar.class]) [(HFTopBar *)v layoutForWindowBounds:card.bounds];
-        if ([v isKindOfClass:HFResizeCorner.class]) [(HFResizeCorner *)v layoutInHostBounds:card.bounds];
+#pragma mark - Layout
+
+static void HFLayoutChrome(BOOL verbose) {
+    UIView *card = gCard;
+    HFChromeWindow *cw = gChrome;
+    if (!cw || !card || !card.window) return;
+    CGRect rect = [card convertRect:card.bounds toView:nil];
+    if (rect.size.width < 1.0 || rect.size.height < 1.0) return;
+
+    if (!gBar) {
+        gBar = [[HFTopBar alloc] initWithHostWindow:card.window];
+        [cw addSubview:gBar];
     }
+    if (!gCorner) {
+        gCorner = [[HFResizeCorner alloc] initWithTargetView:card];
+        [cw addSubview:gCorner];
+    }
+    gBar.hostView = card;
+    gCorner.targetView = card;
+    [gBar layoutForCardRect:rect];
+    [gCorner layoutForCardRect:rect];
+
+    if (verbose) {
+        HFLog(@"layout card=%.0f,%.0f %.0fx%.0f cls=%@", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, NSStringFromClass(card.class));
+        HFLog(@"  pill=%.0f,%.0f %.0fx%.0f arc=%.0f,%.0f %.0fx%.0f", gBar.frame.origin.x + (gBar.frame.size.width - gBar.frame.size.width*0) , gBar.frame.origin.y, gBar.frame.size.width, gBar.frame.size.height, gCorner.frame.origin.x, gCorner.frame.origin.y, gCorner.frame.size.width, gCorner.frame.size.height);
+    }
+}
+
+static void HFAttach(UIViewController *hud, const char *who, BOOL logTree) {
+    if (!hud) return;
+    gHud = hud;
+    if (logTree) {
+        HFLog(@"--- windows ---");
+        HFLogWindows();
+        HFLog(@"--- hud.view ---");
+        HFLogView(@"view", hud.view);
+        if (logTree && hud.view.subviews.count) {
+            NSMutableString *s = [NSMutableString string];
+            for (UIView *sub in hud.view.subviews) [s appendFormat:@"%@(%.0f,%.0f %.0fx%.0f) ", NSStringFromClass(sub.class), sub.frame.origin.x, sub.frame.origin.y, sub.frame.size.width, sub.frame.size.height];
+            HFLog(@"view.subviews: %@", s);
+        }
+    }
+    UIView *card = HFResolveCard(hud, logTree);
+    if (!card) return;
+    // same card: just refresh; different card: repoint controls
+    gCard = card;
+    if (!HFEnsureChrome()) return;
+    HFApplyShadow(card);
+    HFLayoutChrome(YES);
+    HFLog(@"attach(%s) card=%@", who, NSStringFromClass(card.class));
 }
 
 #pragma mark - HudViewController hooks
 
 static void hf_viewDidAppear(id self, SEL _cmd, BOOL animated) {
+    static dispatch_once_t once;
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, BOOL))o)(self, _cmd, animated);
-    UIView *card = [self view];
-    HFLog(@"didAppear view=%@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass(card.class), card.frame.origin.x, card.frame.origin.y, card.frame.size.width, card.frame.size.height);
-    HFLogViewTree(card, 0, 2);
-    HFLogOverlaySetup();
-    HFAttachChromeToCard(card, self, "didAppear");
+    dispatch_once(&once, ^{ HFLogOverlaySetup(); });
+    HFLog(@"didAppear");
+    HFAttach((UIViewController *)self, "didAppear", YES);
 }
 
 static void hf_layoutSubviews(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    UIView *card = [self view];
-    HFSyncChrome(card);
-    static NSInteger lastKey = -1;
-    NSInteger key = (NSInteger)llround(card.bounds.size.width) * 10000 + (NSInteger)llround(card.bounds.size.height);
-    if (key != lastKey) {
-        lastKey = key;
-        HFLog(@"layout view=%@ b=%.0fx%.0f f=%.0f,%.0f", NSStringFromClass(card.class), card.bounds.size.width, card.bounds.size.height, card.frame.origin.x, card.frame.origin.y);
-    }
+    HFLayoutChrome(NO);
 }
 
 static void hf_creatGestures(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    UIView *card = [self view];
-    NSMutableString *classes = [NSMutableString string];
-    for (UIGestureRecognizer *g in card.gestureRecognizers) [classes appendFormat:@"%@ ", NSStringFromClass(g.class)];
-    HFLog(@"gestures=%lu %@", (unsigned long)card.gestureRecognizers.count, classes);
-    HFAttachChromeToCard(card, self, "gestures");
+    HFLog(@"creatGestures");
+    HFAttach((UIViewController *)self, "gestures", NO);
 }
 
 static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, gesture);
-    static __weak id lastGesture;
-    static NSInteger lastState = -2;
-    NSInteger st = [gesture isKindOfClass:UIGestureRecognizer.class] ? [(UIGestureRecognizer *)gesture state] : -1;
-    if (gesture != lastGesture || st != lastState) {
-        lastGesture = gesture; lastState = st;
-        HFLog(@"moveTouch %@ state=%ld", NSStringFromClass([gesture class]), (long)st);
-    }
+    HFLayoutChrome(NO);
 }
 
 static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, arg);
     static __weak id lastArg;
-    if (arg == lastArg) return;
-    lastArg = arg;
-    UIView *v = nil;
-    @try { v = [self valueForKey:@"appTouchView"]; } @catch (NSException *e) {}
-    HFLog(@"touchView model=%@ view=%@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass([arg class]), NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height);
+    if (arg != lastArg) { lastArg = arg; HFLog(@"updateAppTouchViewFor arg=%@", NSStringFromClass([arg class])); }
+    HFLayoutChrome(NO);
 }
 
 static void hf_minus(id self, SEL _cmd, id sender) {
     HFLog(@"minus sender=%@", NSStringFromClass([sender class]));
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
+    HFLayoutChrome(NO);
 }
 
 static void hf_close(id self, SEL _cmd, id sender) {
     HFLog(@"close sender=%@", NSStringFromClass([sender class]));
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
+    HFLayoutChrome(YES);
 }
 
 #pragma mark - ApplicationHomeController hooks (logging only for now)
 
 static void hf_openMinusTableView(id self, SEL _cmd, id sender) {
-    HFLog(@"Home openMinusTableView sender=%@", NSStringFromClass([sender class]));
+    HFLog(@"Home openMinusTableView");
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
 static void hf_closeMinusTableView(id self, SEL _cmd, id sender) {
-    HFLog(@"Home closeMinusTableView");
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
 static void hf_openMinusEffectView(id self, SEL _cmd, id sender) {
-    HFLog(@"Home openMinusEffectView sender=%@", NSStringFromClass([sender class]));
+    HFLog(@"Home openMinusEffectView");
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
 static void hf_closeMinusEffectView(id self, SEL _cmd, id sender) {
-    HFLog(@"Home closeMinusEffectView");
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
@@ -218,5 +301,9 @@ __attribute__((constructor)) static void HFInit(void) {
         }
         HFLogOverlaySetup();
         HFLog(@"hooks=%d hud=%d home=%d", gHookCount, hud != nil, home != nil);
+        // Follow the card while the host moves/resizes it on its own.
+        static NSTimer *timer;
+        timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *t) { HFLayoutChrome(NO); }];
+        [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
     });
 }
