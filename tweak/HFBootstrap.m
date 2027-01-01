@@ -11,8 +11,10 @@ extern void HFInstallCrashHandler(void);
 
 static HFChromeWindow *gChrome;
 static __weak UIView *gCard;       ///< the visual floating card used for geometry
-static __weak HFTopBar *gBar;
-static __weak HFResizeCorner *gCorner;
+/// Strong references: these views are owned by the chrome window once added,
+/// but must stay alive across creation statements too.
+static HFTopBar *gBar;
+static HFResizeCorner *gCorner;
 static __weak UIViewController *gHud;
 
 typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
@@ -144,6 +146,15 @@ static void HFApplyShadow(UIView *card) {
         sup.layer.shadowColor = UIColor.blackColor.CGColor;
         sup.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:sup.bounds cornerRadius:radius].CGPath;
     }
+    UIWindow *win = card.window;
+    if (win) {
+        win.layer.shadowOpacity = HFShadowOpacity;
+        win.layer.shadowRadius = HFShadowRadius;
+        win.layer.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
+        win.layer.shadowColor = UIColor.blackColor.CGColor;
+        win.layer.masksToBounds = NO;
+    }
+    HFLog(@"shadow card=%@ op=%.2f r=%.0f mask=%d sup=%@", NSStringFromClass(card.class), l.shadowOpacity, l.shadowRadius, l.masksToBounds, NSStringFromClass(sup.class));
 }
 
 #pragma mark - Layout
@@ -170,7 +181,8 @@ static void HFLayoutChrome(BOOL verbose) {
 
     if (verbose) {
         HFLog(@"layout card=%.0f,%.0f %.0fx%.0f cls=%@", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, NSStringFromClass(card.class));
-        HFLog(@"  pill=%.0f,%.0f %.0fx%.0f arc=%.0f,%.0f %.0fx%.0f", gBar.frame.origin.x + (gBar.frame.size.width - gBar.frame.size.width*0) , gBar.frame.origin.y, gBar.frame.size.width, gBar.frame.size.height, gCorner.frame.origin.x, gCorner.frame.origin.y, gCorner.frame.size.width, gCorner.frame.size.height);
+        HFLog(@"  pill=%.0f,%.0f %.0fx%.0f arc=%.0f,%.0f %.0fx%.0f", gBar.frame.origin.x, gBar.frame.origin.y, gBar.frame.size.width, gBar.frame.size.height, gCorner.frame.origin.x, gCorner.frame.origin.y, gCorner.frame.size.width, gCorner.frame.size.height);
+        HFLog(@"  barSuper=%@ arcSuper=%@ cwSuper=%d", NSStringFromClass(gBar.superview.class), NSStringFromClass(gCorner.superview.class), gBar.superview == cw && gCorner.superview == cw);
     }
 }
 
