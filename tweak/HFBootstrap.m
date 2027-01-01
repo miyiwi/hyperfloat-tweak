@@ -117,31 +117,60 @@ static void hf_layoutEntry(HFEntry *e) {
     e.lastSize = card.bounds.size;
 }
 
+/// YES when our two controls are already the top-most subviews of `card`.
+/// Reading `subviews` is side-effect free; calling bringSubviewToFront:
+/// unconditionally would dirty the card's layout on every tick.
+static BOOL hf_chromeOnTop(UIView *card, HFEntry *e) {
+    NSArray<UIView *> *subs = card.subviews;
+    NSUInteger n = subs.count;
+    if (n < 2) return NO;
+    UIView *last = subs[n - 1];
+    UIView *prev = subs[n - 2];
+    return (last == e.bar && prev == e.corner) || (last == e.corner && prev == e.bar);
+}
+
 /// Attach (or re-attach) our two controls inside the card's own hudView so
 /// they scale/move with the small window and sit above its content.
 static void hf_attachHud(UIViewController *hud, id actionTarget) {
     if (!hud) return;
-    UIWindow *win = hud.view.window;
+    UIWindow *win = [hud isViewLoaded] ? hud.view.window : nil;
     if (win) hf_applyWindowShadow(win);
 
     UIView *card = hf_hudViewOf(hud);
     if (!card) return;
 
     HFEntry *e = hf_entryFor(hud);
+    if (e.bar && e.bar.superview == card && e.corner.superview == card) {
+        // Already attached. Only touch subviews when the card size changed;
+        // re-laying out on every callback would dirty layout and can loop.
+        if (!CGSizeEqualToSize(e.lastSize, card.bounds.size)) {
+            hf_layoutEntry(e);
+        } else if (!hf_chromeOnTop(card, e)) {
+            [card bringSubviewToFront:e.bar];
+            [card bringSubviewToFront:e.corner];
+        }
+        return;
+    }
+
     BOOL first = (e.bar == nil);
     if (!e.bar) {
         e.bar = [[HFTopBar alloc] initWithFrame:CGRectZero];
-        e.bar.cardView = card;
         e.bar.actionTarget = actionTarget ?: hud;
         e.bar.tag = 0x48465442;
-        [card addSubview:e.bar];
     }
     if (!e.corner) {
         e.corner = [[HFResizeCorner alloc] init];
-        e.corner.cardView = card;
         e.corner.tag = 0x48464152;
-        [card addSubview:e.corner];
     }
+    // hudView was recreated (or first attach): move both controls onto the
+    // current card.
+    [e.bar removeFromSuperview];
+    [e.corner removeFromSuperview];
+    e.bar.cardView = card;
+    e.corner.cardView = card;
+    [card addSubview:e.bar];
+    [card addSubview:e.corner];
+    e.lastSize = CGSizeZero;
     hf_layoutEntry(e);
     if (first) {
         HFLog(@"attach hudView=%@ b=%.0fx%.0f f=%.0f,%.0f tr=%@", NSStringFromClass(card.class), card.bounds.size.width, card.bounds.size.height, card.frame.origin.x, card.frame.origin.y, NSStringFromCGAffineTransform(card.transform));
@@ -161,15 +190,16 @@ static void hf_tick(void) {
             [gEntries removeObject:e];
             continue;
         }
-        if (!e.bar.superview) {
-            // A window (re)appeared or hudView was recreated: attach again.
+        UIView *card = hf_hudViewOf(hud);
+        if (!card) continue;
+        if (e.bar.cardView != card || e.bar.superview != card || e.corner.superview != card) {
+            // hudView was recreated: attach again to the new card.
             hf_attachHud(hud, hud);
             continue;
         }
-        UIView *card = e.bar.cardView;
         if (!CGSizeEqualToSize(card.bounds.size, e.lastSize)) {
             hf_layoutEntry(e);
-        } else {
+        } else if (!hf_chromeOnTop(card, e)) {
             [card bringSubviewToFront:e.bar];
             [card bringSubviewToFront:e.corner];
         }
@@ -191,12 +221,6 @@ static void hf_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     } @catch (NSException *e) {
         NSLog(@"[HyperFloat] hf_viewDidAppear exception: %@", e);
     }
-}
-
-static void hf_viewDidLayoutSubviews(id self, SEL _cmd) {
-    IMP o = HFOrig(self, _cmd);
-    if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    @try { hf_tick(); } @catch (NSException *e) { NSLog(@"[HyperFloat] tick exception: %@", e); }
 }
 
 static void hf_creatGestures(id self, SEL _cmd) {
@@ -248,7 +272,6 @@ __attribute__((constructor)) static void HFInit(void) {
         Class hud = NSClassFromString(@"HudViewController");
         if (hud) {
             HFHook(hud, "viewDidAppear:", (IMP)hf_viewDidAppear);
-            HFHook(hud, "viewDidLayoutSubviews", (IMP)hf_viewDidLayoutSubviews);
             HFHook(hud, "creatGestures", (IMP)hf_creatGestures);
             HFHook(hud, "setHudView:", (IMP)hf_setHudView);
             HFHook(hud, "updateAppTouchViewFor:", (IMP)hf_updateAppTouchViewFor);
