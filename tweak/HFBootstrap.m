@@ -229,18 +229,6 @@ static void hf_creatGestures(id self, SEL _cmd) {
     @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
 }
 
-static void hf_setHudView(id self, SEL _cmd, id v) {
-    IMP o = HFOrig(self, _cmd);
-    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, v);
-    @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
-}
-
-static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
-    IMP o = HFOrig(self, _cmd);
-    if (o) ((void(*)(id, SEL, id))o)(self, _cmd, arg);
-    @try { hf_attachHud((UIViewController *)self, self); } @catch (NSException *e) { NSLog(@"[HyperFloat] attach exception: %@", e); }
-}
-
 static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, gesture);
@@ -273,8 +261,6 @@ __attribute__((constructor)) static void HFInit(void) {
         if (hud) {
             HFHook(hud, "viewDidAppear:", (IMP)hf_viewDidAppear);
             HFHook(hud, "creatGestures", (IMP)hf_creatGestures);
-            HFHook(hud, "setHudView:", (IMP)hf_setHudView);
-            HFHook(hud, "updateAppTouchViewFor:", (IMP)hf_updateAppTouchViewFor);
             HFHook(hud, "moveTouchView:", (IMP)hf_moveTouchView);
             HFHook(hud, "minus:", (IMP)hf_minus);
             HFHook(hud, "close:", (IMP)hf_close);
