@@ -4,11 +4,14 @@
 
 @implementation HFResizeCorner {
     CAShapeLayer *_arcLayer;
-    CGRect _startCardFrame;   ///< card frame in its superview before the drag
     CGPoint _touchStart;      ///< screen-space touch at drag start
     BOOL _dragging;
     CGRect _cardRect;         ///< last known card rect in chrome coordinates
     BOOL _cardVisible;
+    CGRect _startBounds;
+    CGPoint _startCenter;
+    CGFloat _startScreenW, _startScreenH;
+    CGRect _startRect;
 }
 
 @synthesize targetView = _targetView;
@@ -102,14 +105,21 @@
     return [self pointInside:point withEvent:event] ? self : nil;
 }
 
+static CGFloat hf_minScreenW(void) { return HFResizeMinWindowW; }
+static CGFloat hf_minScreenH(void) { return HFResizeMinWindowH; }
+
 - (void)touchDown:(UIControl *)sender event:(UIEvent *)event {
     UIView *target = _targetView;
     if (!target) return;
     _dragging = YES;
-    _startCardFrame = target.frame;
+    _startBounds = target.bounds;
+    _startCenter = target.center;
+    _startRect = _cardRect;
+    _startScreenW = _cardRect.size.width;
+    _startScreenH = _cardRect.size.height;
     UITouch *t = event.allTouches.anyObject;
     _touchStart = t ? [t locationInView:nil] : CGPointZero;
-    HFLog(@"HFRES down card=%.0f,%.0f %.0fx%.0f", _startCardFrame.origin.x, _startCardFrame.origin.y, _startCardFrame.size.width, _startCardFrame.size.height);
+    HFLog(@"HFRES down %.0f,%.0f %.0fx%.0f", _cardRect.origin.x, _cardRect.origin.y, _startScreenW, _startScreenH);
     _arcLayer.strokeColor = UIColor.systemBlueColor.CGColor;
 }
 
@@ -122,15 +132,30 @@
     CGPoint p = [t locationInView:nil];
     CGFloat dx = p.x - _touchStart.x;
     CGFloat dy = p.y - _touchStart.y;
-    // Bottom-left handle: the opposite (top-right) corner stays anchored.
-    // Dragging left (dx<0) widens the card toward the left; dragging down
-    // (dy>0) increases its height; the left edge follows the finger.
-    CGFloat minW = HFResizeMinWindowW, minH = HFResizeMinWindowH;
-    CGFloat newW = MAX(minW, _startCardFrame.size.width - dx);
-    CGFloat newH = MAX(minH, _startCardFrame.size.height + dy);
-    CGFloat newX = _startCardFrame.origin.x + (_startCardFrame.size.width - newW);
-    target.frame = CGRectMake(newX, _startCardFrame.origin.y, newW, newH);
-    HFLog(@"HFRES move %.0f,%.0f %.0fx%.0f", newX, _startCardFrame.origin.y, newW, newH);
+    // Bottom-left corner stays put; the top-right follows the finger. Work in
+    // screen space then convert the delta to the target's own coordinate scale
+    // (the host scales hudView with a transform, so bounds != screen size).
+    CGFloat w0 = MAX(_startScreenW, 1.0), h0 = MAX(_startScreenH, 1.0);
+    CGFloat newScreenW = MAX(hf_minScreenW(), w0 - dx);
+    CGFloat newScreenH = MAX(hf_minScreenH(), h0 + dy);
+    CGFloat scaleX = _startBounds.size.width / w0;
+    CGFloat scaleY = _startBounds.size.height / h0;
+    CGFloat newBoundsW = newScreenW * scaleX;
+    CGFloat newBoundsH = newScreenH * scaleY;
+    CGRect b = target.bounds;
+    b.size = CGSizeMake(newBoundsW, newBoundsH);
+    target.bounds = b;
+    // Keep the top-right corner fixed on screen: recompute centre from the
+    // original bottom-left screen point plus half the new screen size.
+    CGFloat blX = _startRect.origin.x;
+    CGFloat blY = CGRectGetMaxY(_startRect);
+    CGPoint newCenter = CGPointMake(blX + newScreenW / 2.0, blY - newScreenH / 2.0);
+    UIView *parent = target.superview;
+    if (parent) {
+        CGPoint pc = [parent convertPoint:newCenter fromView:nil];
+        target.center = pc;
+    }
+    HFLog(@"HFRES move w=%.0f h=%.0f (b %.0fx%.0f)", newScreenW, newScreenH, newBoundsW, newBoundsH);
 }
 
 - (void)touchUp:(UIControl *)sender event:(UIEvent *)event {
@@ -138,7 +163,7 @@
     _dragging = NO;
     [self updateAppearance];
     UIView *target = _targetView;
-    HFLog(@"HFRES end %.0f,%.0f %.0fx%.0f", target.frame.origin.x, target.frame.origin.y, target.frame.size.width, target.frame.size.height);
+    HFLog(@"HFRES end bounds=%.0fx%.0f", target.bounds.size.width, target.bounds.size.height);
 }
 
 @end
