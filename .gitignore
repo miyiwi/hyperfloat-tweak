@@ -1,0 +1,10 @@
+# build outputs
+build/
+output/
+__pycache__/
+*.o
+*.dylib
+# local reference copies
+.refs/
+analysis/
+.DS_Store
