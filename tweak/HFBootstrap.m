@@ -11,19 +11,21 @@ extern void HFInstallCrashHandler(void);
 
 @interface HFEntry : NSObject
 @property (nonatomic, weak) UIViewController *hud;
-@property (nonatomic, weak) UIView *card;      ///< hud.view (may be faded / not the visible one)
-@property (nonatomic, weak) UIView *pv;        ///< ApplicationModel.presentationView (real app surface)
+@property (nonatomic, weak) id model;          ///< ApplicationModel bound to this HUD
+@property (nonatomic, weak) UIView *pv;        ///< model.presentationView: real app surface
 @property (nonatomic, strong) HFTopBar *bar;
 @property (nonatomic, strong) HFResizeCorner *corner;
 @property (nonatomic, weak) id actionTarget;
 @property (nonatomic, assign) BOOL visible;
-@property (nonatomic, assign) BOOL dumped;
+@property (nonatomic, assign) BOOL dumpedHud;
+@property (nonatomic, assign) BOOL dumpedModel;
 @end
 @implementation HFEntry
 @end
 
 static HFChromeWindow *gChrome;
 static NSMutableArray<HFEntry *> *gEntries;
+static BOOL gTreeDumped;
 
 typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
 static HFHookRec gHooks[48];
@@ -64,6 +66,14 @@ static IMP HFOrig(id obj, SEL sel) {
     return NULL;
 }
 
+/// Read an ivar by name directly (KVC throws / returns nil for some private classes).
+static id HFIvar(id obj, const char *name) {
+    if (!obj) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(obj), name);
+    if (!iv) return nil;
+    return object_getIvar(obj, iv);
+}
+
 static id HFKV(id obj, NSString *key) {
     if (!obj) return nil;
     @try { return [obj valueForKey:key]; } @catch (NSException *e) { return nil; }
@@ -93,7 +103,7 @@ static HFChromeWindow *HFEnsureChrome(void) {
     return cw;
 }
 
-#pragma mark - Describing views
+#pragma mark - Describe views
 
 static CGRect HFScreenRect(UIView *v) {
     if (!v) return CGRectZero;
@@ -103,10 +113,9 @@ static CGRect HFScreenRect(UIView *v) {
 static NSString *HFVDesc(UIView *v) {
     if (!v) return @"nil";
     CGRect r = HFScreenRect(v);
-    return [NSString stringWithFormat:@"%@ %.0f,%.0f %.0fx%.0f a=%.2f h=%d", NSStringFromClass(v.class), r.origin.x, r.origin.y, r.size.width, r.size.height, v.alpha, v.hidden];
+    return [NSString stringWithFormat:@"%@ f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f %.0fx%.0f a=%.2f h=%d", NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, r.origin.x, r.origin.y, r.size.width, r.size.height, v.alpha, v.hidden];
 }
 
-/// Real on-screen visibility of a hosted content view.
 static BOOL HFIsViewShown(UIView *v) {
     if (!v || !v.window) return NO;
     UIWindow *w = v.window;
@@ -122,25 +131,31 @@ static BOOL HFIsViewShown(UIView *v) {
     return YES;
 }
 
-static NSString *HFNotShownReason(UIView *v) {
-    if (!v) return @"nil";
-    UIWindow *w = v.window;
-    if (!w) return @"window=nil";
-    if (w.hidden) return @"win.hidden";
-    if (w.alpha < 0.05) return [NSString stringWithFormat:@"win.a=%.2f", w.alpha];
-    for (UIView *x = v; x && x != w; x = x.superview) {
-        if (x.hidden) return [NSString stringWithFormat:@"%@.hidden", NSStringFromClass(x.class)];
-        if (x.alpha < 0.05) return [NSString stringWithFormat:@"%@.a=%.2f", NSStringFromClass(x.class), x.alpha];
+/// Walk the host window tree looking for candidate app-surface views.
+static void HFScanTree(UIView *v, int depth, int maxDepth, int *budget) {
+    if (!v || depth > maxDepth || *budget <= 0) return;
+    (*budget)--;
+    if (depth > 0 && depth <= 3) {
+        NSString *cls = NSStringFromClass(v.class);
+        BOOL interesting = [cls containsString:@"FB"] || [cls containsString:@"Scene"] || [cls containsString:@"Presentation"] || [cls containsString:@"Hud"] || [cls containsString:@"Host"] || v.subviews.count == 0;
+        if (interesting) HFLog(@" tree %@", HFVDesc(v));
     }
-    CGRect r = HFScreenRect(v);
-    return [NSString stringWithFormat:@"r=%.0f,%.0f %.0fx%.0f", r.origin.x, r.origin.y, r.size.width, r.size.height];
+    for (UIView *s in v.subviews) HFScanTree(s, depth + 1, maxDepth, budget);
+}
+
+static void HFOneTimeTreeDump(void) {
+    if (gTreeDumped) return;
+    gTreeDumped = YES;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if ([w isKindOfClass:HFChromeWindow.class]) continue;
+        HFLog(@"win %@", HFVDesc(w));
+        int budget = 40;
+        HFScanTree(w, 1, 6, &budget);
+    }
 }
 
 #pragma mark - Shadow
 
-/// Soft drop shadow under the card. Applied to the hosted app surface's layer
-/// (presentationView) and, best-effort, the layer of its superview chain, so
-/// the shadow is drawn outside the transparent rounded card.
 static void HFApplyShadow(UIView *card) {
     if (!card) return;
     CALayer *l = card.layer;
@@ -150,8 +165,6 @@ static void HFApplyShadow(UIView *card) {
     l.shadowRadius = HFShadowRadius;
     l.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
     l.shadowPath = [UIBezierPath bezierPathWithRoundedRect:card.bounds cornerRadius:HFResizeArcCornerInset].CGPath;
-    // The presentationView may be masked by its container; put the same shadow
-    // on the window layer positioned at the card's on-screen rect.
     UIWindow *win = card.window;
     if (win) {
         CALayer *wl = win.layer;
@@ -171,54 +184,43 @@ static HFEntry *HFEntryForHud(UIViewController *hud) {
     for (HFEntry *e in gEntries) if (e.hud == hud) return e;
     HFEntry *e = [[HFEntry alloc] init];
     e.hud = hud;
+    e.actionTarget = hud;
     [gEntries addObject:e];
     return e;
-}
-
-/// One-time dump of the HUD hierarchy so we can see where the real app
-/// surface lives (hud.view is faded, so it is not the visible card).
-static void HFDumpEntry(HFEntry *e) {
-    UIViewController *hud = e.hud;
-    HFLog(@"HUD %p", hud);
-    HFLog(@" v %@", HFVDesc(hud.view));
-    id hv = HFKV(hud, @"hudView");
-    if ([hv isKindOfClass:UIView.class]) HFLog(@" hudView %@", HFVDesc(hv));
-    id model = HFKV(hud, @"appModel");
-    HFLog(@" model %@", model ? NSStringFromClass([model class]) : @"nil");
-    id pv = HFKV(model, @"presentationView");
-    if ([pv isKindOfClass:UIView.class]) {
-        e.pv = pv;
-        HFLog(@" pv %@", HFVDesc(pv));
-        UIView *p = ((UIView *)pv).superview;
-        int n = 0;
-        while (p && n < 3) {
-            HFLog(@"  ^ %@", HFVDesc(p));
-            p = p.superview;
-            n++;
-        }
-        UIWindow *w = ((UIView *)pv).window;
-        HFLog(@"  win %@ h=%d a=%.1f lv=%.0f shown=%d", NSStringFromClass(w.class), w.hidden, w.alpha, w.windowLevel, HFIsViewShown(pv));
-    } else {
-        HFLog(@" pv nil");
-    }
-    id size = HFKV(model, @"appHudViewSize");
-    if (size) HFLogV(@"[HF] appHudViewSize=%@", size);
 }
 
 static void HFRefreshEntry(HFEntry *e) {
     UIViewController *hud = e.hud;
     if (!hud) return;
-    if (!e.card) e.card = hud.view;
-    if (!e.dumped) {
-        e.dumped = YES;
-        HFDumpEntry(e);
+
+    // Bind the model as soon as the HUD gets one (it is nil for pre-created HUDs).
+    id model = e.model;
+    if (!model) {
+        model = HFIvar(hud, "_appModel");
+        if (!model) model = HFKV(hud, @"appModel");
+        if (model) e.model = model;
     }
+    if (model && !e.dumpedModel) {
+        e.dumpedModel = YES;
+        HFLog(@"MODEL %@ hud=%p", NSStringFromClass([model class]), hud);
+        HFLog(@" m.pv %@", HFVDesc(HFIvar(model, "_presentationView")));
+        HFLog(@" m.presenter %@", HFIvar(model, "_presenter") ? NSStringFromClass([HFIvar(model, "_presenter") class]) : @"nil");
+        HFLog(@" m.hud %@", HFVDesc(HFIvar(model, "_hudViewController")));
+        HFLog(@" m.appHudViewSize %@", HFKV(model, @"appHudViewSize"));
+    }
+    // presentationView may be created after the model appears; read it live.
+    UIView *pv = nil;
+    if (model) {
+        id raw = HFIvar(model, "_presentationView");
+        if (![raw isKindOfClass:UIView.class]) raw = HFKV(model, @"presentationView");
+        if ([raw isKindOfClass:UIView.class]) pv = raw;
+    }
+    e.pv = pv;
+
     HFChromeWindow *cw = gChrome;
-    UIView *pv = e.pv;
     BOOL vis = HFIsViewShown(pv) && cw != nil;
 
     if (vis) {
-        // The anchor is the hosted app surface itself, positioned in screen coordinates.
         CGRect rect = HFScreenRect(pv);
         if (!e.bar) {
             e.bar = [[HFTopBar alloc] initWithHostWindow:pv.window];
@@ -228,7 +230,6 @@ static void HFRefreshEntry(HFEntry *e) {
             e.corner = [[HFResizeCorner alloc] initWithTargetView:pv];
             [cw addSubview:e.corner];
         }
-        e.actionTarget = e.actionTarget ?: hud;
         e.bar.actionTarget = e.actionTarget;
         e.bar.hostView = pv;
         e.corner.targetView = pv;
@@ -242,7 +243,7 @@ static void HFRefreshEntry(HFEntry *e) {
             HFLog(@"SHOW %@ r=%.0f,%.0f %.0fx%.0f", NSStringFromClass(pv.class), rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
             HFLog(@"  pill=%.0f,%.0f %.0fx%.0f arc=%.0f,%.0f %.0fx%.0f", e.bar.frame.origin.x, e.bar.frame.origin.y, e.bar.frame.size.width, e.bar.frame.size.height, e.corner.frame.origin.x, e.corner.frame.origin.y, e.corner.frame.size.width, e.corner.frame.size.height);
             UIWindow *w = pv.window;
-            HFLog(@"  win=%@ hid=%d a=%.1f lv=%.0f", NSStringFromClass(w.class), w.hidden, w.alpha, w.windowLevel);
+            HFLog(@"  pv.parent=%@ pv.win=%@ hid=%d a=%.1f lv=%.0f", NSStringFromClass(pv.superview.class), NSStringFromClass(w.class), w.hidden, w.alpha, w.windowLevel);
         }
         e.visible = YES;
     } else {
@@ -257,6 +258,11 @@ static void HFRefreshEntry(HFEntry *e) {
 
 static void HFRefreshAll(void) {
     if (!gEntries.count) return;
+    // Once the app has been up a moment, dump the host view tree to find the
+    // real floating-card view class in case presentationView never appears.
+    static CFAbsoluteTime t0;
+    if (!t0) t0 = CFAbsoluteTimeGetCurrent();
+    if (!gTreeDumped && CFAbsoluteTimeGetCurrent() - t0 > 1.2) HFOneTimeTreeDump();
     for (HFEntry *e in [gEntries copy]) {
         if (!e.hud) {
             if (e.bar) { [e.bar dismissMenu]; [e.bar removeFromSuperview]; }
@@ -268,11 +274,11 @@ static void HFRefreshAll(void) {
     }
 }
 
-static void HFAttach(UIViewController *hud, NSString *reason) {
+static void HFAttach(UIViewController *hud) {
     if (!hud) return;
     HFEnsureChrome();
     HFEntry *e = HFEntryForHud(hud);
-    if (!e.actionTarget) e.actionTarget = hud;
+    if (!e.dumpedHud && !gEntries.count) {}
     HFRefreshEntry(e);
 }
 
@@ -283,7 +289,7 @@ static void hf_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, BOOL))o)(self, _cmd, animated);
     dispatch_once(&once, ^{ HFLogOverlaySetup(); });
-    HFAttach((UIViewController *)self, @"didAppear");
+    HFAttach((UIViewController *)self);
 }
 
 static void hf_layoutSubviews(id self, SEL _cmd) {
@@ -295,7 +301,7 @@ static void hf_layoutSubviews(id self, SEL _cmd) {
 static void hf_creatGestures(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    HFAttach((UIViewController *)self, @"gestures");
+    HFAttach((UIViewController *)self);
 }
 
 static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
@@ -307,6 +313,11 @@ static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
 static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, arg);
+    static __weak id lastArg;
+    if (arg && arg != lastArg) {
+        lastArg = arg;
+        HFLog(@"updateTouch arg=%@ hud=%p", NSStringFromClass([arg class]), (void *)self);
+    }
     HFRefreshAll();
 }
 
