@@ -14,5 +14,7 @@
 - (instancetype)initWithTargetView:(UIView *)target;
 /// `cardRect` is the card's rectangle in the chrome window's coordinates.
 - (void)layoutForCardRect:(CGRect)cardRect;
+/// YES while the card is actually visible; the handle hides itself otherwise.
+- (void)setCardVisible:(BOOL)visible;
 
 @end
