@@ -16,6 +16,7 @@ extern void HFInstallCrashHandler(void);
 @property (nonatomic, strong) HFResizeCorner *corner;
 @property (nonatomic, assign) BOOL visible;
 @property (nonatomic, assign) BOOL logged;
+@property (nonatomic, assign) BOOL hideReasonLogged;
 @end
 @implementation HFEntry
 @end
@@ -88,45 +89,57 @@ static HFChromeWindow *HFEnsureChrome(void) {
 
 #pragma mark - Card resolution
 
-/// Pick the visually meaningful card view of a HudViewController.
+/// Pick the view that actually shows the floating card.
+/// `hud.view` is the positioned container the host moves around (it reports
+/// the real on-screen rect such as 276,448 138x298).  The KVC subviews
+/// (`hudView`, `appTouchView`) are laid out in the card's unscaled 430x932
+/// design space before presentation, so they are NOT reliable for placement.
 static UIView *HFResolveCard(UIViewController *hud, BOOL log) {
-    NSArray<NSString *> *keys = @[@"hudView", @"appTouchView", @"effectView"];
-    UIView *best = nil;
-    for (NSString *k in keys) {
-        if (![hud respondsToSelector:NSSelectorFromString(k)]) continue;
-        UIView *v = nil;
-        @try { v = [hud performSelector:NSSelectorFromString(k)]; } @catch (NSException *e) { v = nil; }
-        if (![v isKindOfClass:UIView.class]) continue;
+    UIView *root = nil;
+    @try { root = hud.view; } @catch (NSException *e) { root = nil; }
+    if (root) {
         if (log) {
-            CGRect s = [v convertRect:v.bounds toView:nil];
-            HFLog(@"kvc %@ %@ f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f hid=%d a=%.2f", k, NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, s.origin.x, s.origin.y, v.hidden, v.alpha);
+            CGRect s = [root convertRect:root.bounds toView:nil];
+            HFLog(@"card=hud.view f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f %.0fx%.0f hid=%d clip=%d", root.frame.origin.x, root.frame.origin.y, root.frame.size.width, root.frame.size.height, s.origin.x, s.origin.y, s.size.width, s.size.height, root.hidden, root.clipsToBounds);
         }
-        if (!best) {
-            CGRect s = [v convertRect:v.bounds toView:nil];
-            if (s.size.width > 1 && s.size.height > 1 && !v.hidden) best = v;
-        }
+        return root;
     }
-    if (!best) best = hud.view;
-    return best;
+    return nil;
 }
 
-/// Is the card actually on screen right now? The host creates HUD controllers
-/// before their windows become visible, so we must not show chrome until then.
+/// Gate chrome on the card's real on-screen state.  Returns NO while the host
+/// is still constructing the HUD (window nil / off-screen / layout not ready).
 static BOOL HFIsCardVisible(UIView *card) {
     if (!card || !card.window) return NO;
     UIWindow *w = card.window;
     if (w.hidden || w.alpha < 0.05) return NO;
-    if (w.windowScene && w.windowScene.activationState != UISceneActivationStateForegroundActive) return NO;
-    for (UIView *v = card; v; v = v.superview) {
+    for (UIView *v = card; v && v != w; v = v.superview) {
         if (v.hidden || v.alpha < 0.05) return NO;
     }
+    // Use screen coordinates (toView:nil), the same space the host reports the
+    // card in (e.g. 276,448 138x298 on a 414x896 screen).
     CGRect r = [card convertRect:card.bounds toView:nil];
     CGRect scr = w.windowScene ? w.windowScene.coordinateSpace.bounds : UIScreen.mainScreen.bounds;
     if (r.size.width < 20 || r.size.height < 20) return NO;
     if (!CGRectIntersectsRect(r, scr)) return NO;
-    // A card that covers the entire screen is the launcher itself, not a floating window.
+    // A card that covers the whole screen is the launcher itself, not a popup.
     if (r.size.width >= scr.size.width - 1 && r.size.height >= scr.size.height - 1) return NO;
     return YES;
+}
+
+/// One-line description of why the visibility gate rejected the card.
+static NSString *HFVisibilityReason(UIView *card) {
+    if (!card) return @"no card";
+    UIWindow *w = card.window;
+    if (!w) return @"window=nil";
+    if (w.hidden) return @"win.hidden";
+    if (w.alpha < 0.05) return [NSString stringWithFormat:@"win.alpha=%.2f", w.alpha];
+    for (UIView *v = card; v && v != w; v = v.superview) {
+        if (v.hidden) return [NSString stringWithFormat:@"%@ hidden", NSStringFromClass(v.class)];
+        if (v.alpha < 0.05) return [NSString stringWithFormat:@"%@ alpha=%.2f", NSStringFromClass(v.class), v.alpha];
+    }
+    CGRect r = [card convertRect:card.bounds toView:nil];
+    return [NSString stringWithFormat:@"rect=%.0f,%.0f %.0fx%.0f", r.origin.x, r.origin.y, r.size.width, r.size.height];
 }
 
 static void HFApplyShadow(UIView *card) {
@@ -177,7 +190,8 @@ static void HFRefreshEntry(HFEntry *e) {
     BOOL vis = HFIsCardVisible(card);
 
     if (vis && cw) {
-        CGRect rect = [card convertRect:card.bounds toView:cw];
+        // Screen coordinates == chrome window coordinates (both full-screen, origin 0,0).
+        CGRect rect = [card convertRect:card.bounds toView:nil];
         if (!e.bar) {
             e.bar = [[HFTopBar alloc] initWithHostWindow:card.window];
             e.bar.actionTarget = hud;
@@ -211,7 +225,14 @@ static void HFRefreshEntry(HFEntry *e) {
             HFLog(@"HIDE %@", NSStringFromClass(card.class));
             e.visible = NO;
         }
+        // Explain once why the gate is closed, so a black-box run is diagnosable.
+        if (!e.hideReasonLogged) {
+            e.hideReasonLogged = YES;
+            HFLog(@"gate(%p): %@", hud, HFVisibilityReason(card));
+        }
+        return;
     }
+    e.hideReasonLogged = NO;
 }
 
 static void HFRefreshAll(BOOL logInitial) {
