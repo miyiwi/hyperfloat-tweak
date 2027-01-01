@@ -4,10 +4,14 @@
 
 @implementation HFResizeCorner {
     CAShapeLayer *_arcLayer;
-    CGRect _startCardFrame;   ///< card frame (in its superview) before the drag
+    CGRect _startCardFrame;   ///< card frame in its superview before the drag
     CGPoint _touchStart;      ///< screen-space touch at drag start
     BOOL _dragging;
+    CGRect _cardRect;         ///< last known card rect in chrome coordinates
+    BOOL _cardVisible;
 }
+
+@synthesize targetView = _targetView;
 
 - (instancetype)initWithTargetView:(UIView *)target {
     if ((self = [super initWithFrame:CGRectZero])) {
@@ -27,6 +31,8 @@
         [self addTarget:self action:@selector(touchDown:event:) forControlEvents:UIControlEventTouchDown];
         [self addTarget:self action:@selector(touchDrag:event:) forControlEvents:UIControlEventTouchDragInside | UIControlEventTouchDragOutside | UIControlEventTouchDragEnter | UIControlEventTouchDragExit];
         [self addTarget:self action:@selector(touchUp:event:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        self.hidden = YES;
+        self.userInteractionEnabled = NO;
     }
     return self;
 }
@@ -39,49 +45,58 @@
 - (void)updateAppearance {
     BOOL dark = NO;
     if (@available(iOS 13.0, *)) dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    // Light grey hairline arc that reads on both light and dark wallpapers.
     UIColor *c = dark
-        ? [UIColor colorWithWhite:0.88 alpha:0.92]
-        : [UIColor colorWithWhite:0.38 alpha:0.78];
+        ? [UIColor colorWithWhite:0.90 alpha:0.95]
+        : [UIColor colorWithWhite:0.36 alpha:0.82];
     _arcLayer.strokeColor = c.CGColor;
 }
 
-- (void)layoutForCardRect:(CGRect)cardRect {
-    if (cardRect.size.width < 1.0 || cardRect.size.height < 1.0) return;
-
-    // The arc sits outside the card's bottom-left corner: the corner of the
-    // card is assumed rounded by HFResizeArcCornerInset; the arc is concentric
-    // with that rounded corner, HFResizeArcRadius from its centre, and the
-    // whole thing is offset outward from the card by HFResizeArcOutset.
-    CGFloat r = HFResizeArcRadius;
-    CGFloat inset = HFResizeArcCornerInset;
-    CGFloat outset = HFResizeArcOutset;
-    CGFloat pad = HF_RESIZE_ARC_PAD; // transparent padding that enlarges the hot zone
-
-    // Centre of curvature (in chrome/screen coordinates).
-    CGPoint center = CGPointMake(cardRect.origin.x + inset, CGRectGetMaxY(cardRect) - inset);
-
-    // The arc hugs the rounded bottom-left corner from outside: 180deg (left of
-    // centre) to 270deg (below centre), sweeping around the corner.
-    _arcLayer.lineWidth = HFResizeArcLineWidth;
-
-    // Frame: a padded box around the arc's bounding box.
-    CGRect arcBox = CGRectMake(center.x - (r + outset) - HFResizeArcLineWidth * 0.5, center.y,
-                               (r + outset) + HFResizeArcLineWidth * 0.5,
-                               (r + outset) + HFResizeArcLineWidth * 0.5);
-    self.frame = CGRectInset(arcBox, -pad, -pad);
-    _arcLayer.frame = self.bounds;
-
-    // Convert the arc path (screen coords) into this view's local coordinates.
-    CGFloat ox = self.frame.origin.x, oy = self.frame.origin.y;
-    CGPoint localCenter = CGPointMake(center.x - ox, center.y - oy);
-    UIBezierPath *local = [UIBezierPath bezierPathWithArcCenter:localCenter radius:r + outset
-                                                     startAngle:M_PI endAngle:M_PI * 1.5 clockwise:YES];
-    _arcLayer.path = local.CGPath;
-    [self.superview bringSubviewToFront:self];
+- (void)setCardVisible:(BOOL)visible {
+    _cardVisible = visible;
+    self.hidden = !visible;
+    self.userInteractionEnabled = visible;
 }
 
-/// Everything inside the (already padded) frame is a grab zone for the arc.
+- (void)layoutForCardRect:(CGRect)cardRect {
+    _cardRect = cardRect;
+    if (cardRect.size.width < 1.0 || cardRect.size.height < 1.0) return;
+
+    // HyperOS-style corner arc sitting just OUTSIDE the card's bottom-left
+    // rounded corner. The corner's centre of curvature is (x+inset, maxY-inset);
+    // the arc is concentric with the corner at radius (cornerInset + gap) and
+    // sweeps 180deg -> 90deg (decreasing angle): from the left of the centre,
+    // around the outside of the corner, down to below the centre. It bulges
+    // toward the bottom-left, hugging the exterior of the corner.
+    CGFloat inset = HFResizeArcCornerInset;
+    CGFloat gap = HFResizeArcOutset;
+    CGFloat r = inset + gap;
+    CGFloat lw = HFResizeArcLineWidth;
+    CGPoint center = CGPointMake(cardRect.origin.x + inset, CGRectGetMaxY(cardRect) - inset);
+
+    // Padded control frame around the arc's bounding box (bottom-left quadrant).
+    CGFloat pad = HF_RESIZE_ARC_PAD;
+    CGRect arcBounds = CGRectMake(center.x - r - lw * 0.5, center.y - lw * 0.5, r + lw, r + lw);
+    self.frame = CGRectInset(arcBounds, -pad, -pad);
+
+    CGFloat ox = self.frame.origin.x, oy = self.frame.origin.y;
+    UIBezierPath *path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(center.x - ox, center.y - oy)
+                                                        radius:r startAngle:M_PI endAngle:M_PI_2 clockwise:NO];
+    _arcLayer.frame = self.bounds;
+    _arcLayer.lineWidth = lw;
+    _arcLayer.path = path.CGPath;
+}
+
+/// Only the arc's small area is touchable, padded for a comfortable hot zone.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (_cardRect.size.width < 1.0) return NO;
+    CGFloat lw = HFResizeArcLineWidth;
+    CGFloat r = HFResizeArcCornerInset + HFResizeArcOutset;
+    CGPoint center = CGPointMake(_cardRect.origin.x + HFResizeArcCornerInset, CGRectGetMaxY(_cardRect) - HFResizeArcCornerInset);
+    CGRect arcBox = CGRectMake(center.x - r - lw, center.y - lw, r + lw * 2.0, r + lw * 2.0);
+    CGRect local = CGRectOffset(arcBox, -self.frame.origin.x, -self.frame.origin.y);
+    return CGRectContainsPoint(CGRectInset(local, -HF_RESIZE_ARC_PAD, -HF_RESIZE_ARC_PAD), point);
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.hidden || self.alpha < 0.01 || !self.userInteractionEnabled) return nil;
     return [self pointInside:point withEvent:event] ? self : nil;
@@ -105,17 +120,17 @@
     UITouch *t = event.allTouches.anyObject;
     if (!t) return;
     CGPoint p = [t locationInView:nil];
-    // Screen-space delta == card's superview-space delta (UIWindow, identity transform).
     CGFloat dx = p.x - _touchStart.x;
     CGFloat dy = p.y - _touchStart.y;
-    // Bottom-left corner stays anchored: drag down (+dy) grows height, drag
-    // left (-dx) grows width, and the card's right/bottom edges follow.
-    CGFloat newW = MAX(HFResizeMinWindowW, _startCardFrame.size.width - dx);
-    CGFloat newH = MAX(HFResizeMinWindowH, _startCardFrame.size.height + dy);
+    // Bottom-left handle: the opposite (top-right) corner stays anchored.
+    // Dragging left (dx<0) widens the card toward the left; dragging down
+    // (dy>0) increases its height; the left edge follows the finger.
+    CGFloat minW = HFResizeMinWindowW, minH = HFResizeMinWindowH;
+    CGFloat newW = MAX(minW, _startCardFrame.size.width - dx);
+    CGFloat newH = MAX(minH, _startCardFrame.size.height + dy);
     CGFloat newX = _startCardFrame.origin.x + (_startCardFrame.size.width - newW);
-    CGFloat newY = _startCardFrame.origin.y;
-    target.frame = CGRectMake(newX, newY, newW, newH);
-    HFLog(@"HFRES move %.0f,%.0f %.0fx%.0f", newX, newY, newW, newH);
+    target.frame = CGRectMake(newX, _startCardFrame.origin.y, newW, newH);
+    HFLog(@"HFRES move %.0f,%.0f %.0fx%.0f", newX, _startCardFrame.origin.y, newW, newH);
 }
 
 - (void)touchUp:(UIControl *)sender event:(UIEvent *)event {
