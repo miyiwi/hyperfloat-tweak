@@ -10,36 +10,21 @@ extern void HFInstallCrashHandler(void);
 
 static char kHFChromeAttached;
 
-/// One hook record: the class we patched, the selector, and the IMP to call
-/// for the "original" behaviour.
-typedef struct {
-    Class cls;          ///< class the replacement was installed on
-    SEL sel;
-    IMP orig;           ///< original implementation (own, or inherited super IMP)
-    BOOL own;           ///< YES when we replaced an existing own method
-} HFHookRec;
-
+typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
 static HFHookRec gHooks[48];
 static int gHookCount;
 
-/// Install a replacement for `selName` on `cls`.
-///  * If `cls` implements the method itself, swap IMPs and remember the old IMP.
-///  * If the method is only inherited, ADD an override to `cls` (never touching
-///    the superclass!) and remember the superclass IMP as the original.
+/// Add or replace `selName` on `cls` only. Inherited methods are overridden on
+/// `cls` via class_addMethod; the superclass is never modified.
 static void HFHook(Class cls, const char *selName, IMP replacement) {
     if (!cls) return;
     SEL sel = sel_registerName(selName);
     Method own = class_getInstanceMethod(cls, sel);
-
-    // Determine whether cls itself implements sel.
     unsigned int n = 0;
     Method *list = class_copyMethodList(cls, &n);
     BOOL isOwn = NO;
-    for (unsigned int i = 0; i < n; i++) {
-        if (method_getName(list[i]) == sel) { isOwn = YES; break; }
-    }
+    for (unsigned int i = 0; i < n; i++) if (method_getName(list[i]) == sel) { isOwn = YES; break; }
     free(list);
-
     if (isOwn) {
         IMP old = method_getImplementation(own);
         if (old == replacement) return;
@@ -47,55 +32,67 @@ static void HFHook(Class cls, const char *selName, IMP replacement) {
         gHooks[gHookCount++] = (HFHookRec){ cls, sel, old, YES };
         HFLog(@"hook(own) -[%s %s]", class_getName(cls), selName);
     } else if (own) {
-        // Inherited: add an override on cls only; super implementation is the original.
         IMP superImp = method_getImplementation(own);
         const char *types = method_getTypeEncoding(own);
-        if (class_addMethod(cls, sel, replacement, types)) {
+        if (class_addMethod(cls, sel, replacement, types))
             gHooks[gHookCount++] = (HFHookRec){ cls, sel, superImp, NO };
-            HFLog(@"hook(inherited) -[%s %s]", class_getName(cls), selName);
-        }
     } else {
         HFLog(@"hook skip: -[%s %s] not found", class_getName(cls), selName);
     }
 }
 
-/// Original implementation for `sel` on the exact class of `obj`.
 static IMP HFOrig(id obj, SEL sel) {
-    for (int i = 0; i < gHookCount; i++) {
+    for (int i = 0; i < gHookCount; i++)
         if (gHooks[i].sel == sel && object_getClass(obj) == gHooks[i].cls) return gHooks[i].orig;
-    }
-    // fall back: any record for this sel where obj is a kind of the patched class
-    for (int i = 0; i < gHookCount; i++) {
+    for (int i = 0; i < gHookCount; i++)
         if (gHooks[i].sel == sel && [obj isKindOfClass:gHooks[i].cls]) return gHooks[i].orig;
-    }
     return NULL;
 }
 
-#pragma mark - Chrome attachment
+#pragma mark - Chrome on the card view
 
-static void HFAttachChrome(UIWindow *win, id actionTarget) {
-    if (!win) return;
-    if (objc_getAssociatedObject(win, &kHFChromeAttached)) return;
-    objc_setAssociatedObject(win, &kHFChromeAttached, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void HFLogViewTree(UIView *v, int depth, int maxDepth) {
+    if (!v || depth > maxDepth) return;
+    HFLog(@"[HF] %@ f=%.0f,%.0f %.0fx%.0f tag=%ld", NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height, (long)v.tag);
+    for (UIView *s in v.subviews) {
+        if (depth + 1 <= maxDepth) HFLog(@"[HF]  %@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass(s.class), s.frame.origin.x, s.frame.origin.y, s.frame.size.width, s.frame.size.height);
+    }
+}
 
-    HFResizeCorner *corner = [[HFResizeCorner alloc] initWithHostWindow:win];
-    corner.tag = 0x48464152;
-    [win addSubview:corner];
-    [corner layoutInHostBounds:win.bounds];
+static void HFAttachChromeToCard(UIView *card, id actionTarget, const char *who) {
+    if (!card) return;
+    if (objc_getAssociatedObject(card, &kHFChromeAttached)) return;
+    objc_setAssociatedObject(card, &kHFChromeAttached, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    HFTopBar *bar = [[HFTopBar alloc] initWithHostWindow:win];
+    HFTopBar *bar = [[HFTopBar alloc] initWithHostWindow:nil];
     bar.actionTarget = actionTarget;
+    bar.hostView = card;
     bar.tag = 0x48465442;
-    [win addSubview:bar];
-    [bar layoutForWindowBounds:win.bounds];
+    bar.userInteractionEnabled = YES;
+    [card addSubview:bar];
 
-    win.layer.shadowOpacity = HFShadowOpacity;
-    win.layer.shadowRadius = HFShadowRadius;
-    win.layer.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
-    win.layer.shadowColor = UIColor.blackColor.CGColor;
-    win.layer.masksToBounds = NO;
+    HFResizeCorner *corner = [[HFResizeCorner alloc] initWithTargetView:card];
+    corner.tag = 0x48464152;
+    [card addSubview:corner];
 
-    HFLog(@"attach win=%@ frame=%@", NSStringFromClass(win.class), NSStringFromCGRect(win.frame));
+    // Shadow on the card itself.
+    card.layer.shadowOpacity = HFShadowOpacity;
+    card.layer.shadowRadius = HFShadowRadius;
+    card.layer.shadowOffset = CGSizeMake(0, HFShadowOffsetY);
+    card.layer.shadowColor = UIColor.blackColor.CGColor;
+    card.layer.masksToBounds = NO;
+
+    [bar layoutForWindowBounds:card.bounds];
+    [corner layoutInHostBounds:card.bounds];
+
+    HFLog(@"attach(%s) card=%@ f=%.0f,%.0f %.0fx%.0f win=%@", who, NSStringFromClass(card.class), card.frame.origin.x, card.frame.origin.y, card.frame.size.width, card.frame.size.height, NSStringFromClass(card.window.class));
+}
+
+static void HFSyncChrome(UIView *card) {
+    for (UIView *v in card.subviews) {
+        if ([v isKindOfClass:HFTopBar.class]) [(HFTopBar *)v layoutForWindowBounds:card.bounds];
+        if ([v isKindOfClass:HFResizeCorner.class]) [(HFResizeCorner *)v layoutInHostBounds:card.bounds];
+    }
 }
 
 #pragma mark - HudViewController hooks
@@ -103,39 +100,34 @@ static void HFAttachChrome(UIWindow *win, id actionTarget) {
 static void hf_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, BOOL))o)(self, _cmd, animated);
-    UIView *v = [self view];
-    UIWindow *w = v.window;
-    HFLog(@"didAppear win=%@ frame=%.0f,%.0f %.0fx%.0f", NSStringFromClass(w.class), w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height);
+    UIView *card = [self view];
+    HFLog(@"didAppear view=%@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass(card.class), card.frame.origin.x, card.frame.origin.y, card.frame.size.width, card.frame.size.height);
+    HFLogViewTree(card, 0, 2);
     HFLogOverlaySetup();
-    if (w) HFAttachChrome(w, self);
+    HFAttachChromeToCard(card, self, "didAppear");
 }
 
 static void hf_layoutSubviews(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    UIWindow *w = [self view].window;
-    if (!w) return;
-    for (UIView *v in w.subviews) {
-        if ([v isKindOfClass:HFTopBar.class]) [(HFTopBar *)v layoutForWindowBounds:w.bounds];
-        if ([v isKindOfClass:HFResizeCorner.class]) [(HFResizeCorner *)v layoutInHostBounds:w.bounds];
-    }
+    UIView *card = [self view];
+    HFSyncChrome(card);
     static NSInteger lastKey = -1;
-    NSInteger key = (NSInteger)llround(w.bounds.size.width) * 10000 + (NSInteger)llround(w.bounds.size.height);
+    NSInteger key = (NSInteger)llround(card.bounds.size.width) * 10000 + (NSInteger)llround(card.bounds.size.height);
     if (key != lastKey) {
         lastKey = key;
-        HFLog(@"layout win=%.0fx%.0f center=%.0f,%.0f", w.bounds.size.width, w.bounds.size.height, w.center.x, w.center.y);
+        HFLog(@"layout view=%@ b=%.0fx%.0f f=%.0f,%.0f", NSStringFromClass(card.class), card.bounds.size.width, card.bounds.size.height, card.frame.origin.x, card.frame.origin.y);
     }
 }
 
 static void hf_creatGestures(id self, SEL _cmd) {
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL))o)(self, _cmd);
-    UIView *v = [self view];
+    UIView *card = [self view];
     NSMutableString *classes = [NSMutableString string];
-    for (UIGestureRecognizer *g in v.gestureRecognizers) [classes appendFormat:@"%@ ", NSStringFromClass(g.class)];
-    HFLog(@"gestures=%lu %@", (unsigned long)v.gestureRecognizers.count, classes);
-    UIWindow *w = v.window ?: UIApplication.sharedApplication.keyWindow;
-    if (w) HFAttachChrome(w, self);
+    for (UIGestureRecognizer *g in card.gestureRecognizers) [classes appendFormat:@"%@ ", NSStringFromClass(g.class)];
+    HFLog(@"gestures=%lu %@", (unsigned long)card.gestureRecognizers.count, classes);
+    HFAttachChromeToCard(card, self, "gestures");
 }
 
 static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
@@ -143,8 +135,7 @@ static void hf_moveTouchView(id self, SEL _cmd, id gesture) {
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, gesture);
     static __weak id lastGesture;
     static NSInteger lastState = -2;
-    NSInteger st = -1;
-    if ([gesture isKindOfClass:UIGestureRecognizer.class]) st = [(UIGestureRecognizer *)gesture state];
+    NSInteger st = [gesture isKindOfClass:UIGestureRecognizer.class] ? [(UIGestureRecognizer *)gesture state] : -1;
     if (gesture != lastGesture || st != lastState) {
         lastGesture = gesture; lastState = st;
         HFLog(@"moveTouch %@ state=%ld", NSStringFromClass([gesture class]), (long)st);
@@ -159,7 +150,7 @@ static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
     lastArg = arg;
     UIView *v = nil;
     @try { v = [self valueForKey:@"appTouchView"]; } @catch (NSException *e) {}
-    HFLog(@"updateTouch model=%@ view=%@ frame=%.0f,%.0f %.0fx%.0f", NSStringFromClass([arg class]), NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height);
+    HFLog(@"touchView model=%@ view=%@ f=%.0f,%.0f %.0fx%.0f", NSStringFromClass([arg class]), NSStringFromClass(v.class), v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height);
 }
 
 static void hf_minus(id self, SEL _cmd, id sender) {
@@ -174,26 +165,23 @@ static void hf_close(id self, SEL _cmd, id sender) {
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
 
-#pragma mark - ApplicationHomeController hooks
+#pragma mark - ApplicationHomeController hooks (logging only for now)
 
 static void hf_openMinusTableView(id self, SEL _cmd, id sender) {
     HFLog(@"Home openMinusTableView sender=%@", NSStringFromClass([sender class]));
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
-
 static void hf_closeMinusTableView(id self, SEL _cmd, id sender) {
     HFLog(@"Home closeMinusTableView");
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
-
 static void hf_openMinusEffectView(id self, SEL _cmd, id sender) {
     HFLog(@"Home openMinusEffectView sender=%@", NSStringFromClass([sender class]));
     IMP o = HFOrig(self, _cmd);
     if (o) ((void(*)(id, SEL, id))o)(self, _cmd, sender);
 }
-
 static void hf_closeMinusEffectView(id self, SEL _cmd, id sender) {
     HFLog(@"Home closeMinusEffectView");
     IMP o = HFOrig(self, _cmd);
@@ -228,8 +216,7 @@ __attribute__((constructor)) static void HFInit(void) {
             HFHook(home, "openMinusEffectView:", (IMP)hf_openMinusEffectView);
             HFHook(home, "closeMinusEffectView:", (IMP)hf_closeMinusEffectView);
         }
-        // Log what we did (overlay becomes visible once the first log is queued).
         HFLogOverlaySetup();
-        HFLog(@"hooks installed=%d hud=%d home=%d", gHookCount, hud != nil, home != nil);
+        HFLog(@"hooks=%d hud=%d home=%d", gHookCount, hud != nil, home != nil);
     });
 }
