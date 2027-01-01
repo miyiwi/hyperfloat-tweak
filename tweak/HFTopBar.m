@@ -4,31 +4,32 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+// Menu views live in the card's window (not inside the card) so they are not
+// clipped by the card's rounded corners / masksToBounds.
 static const NSInteger kHFMenuPanelTag = 0x48464D01;
 static const NSInteger kHFMenuShadeTag = 0x48464D03;
 
-/// Convert a point from the given window's coordinate space to screen space.
-static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
-    return [win convertPoint:p toWindow:nil];
-}
-
 @implementation HFTopBar {
-    __weak UIWindow *_hostWindow;
+    UIView *_pillView;
     UIPanGestureRecognizer *_pan;
     UITapGestureRecognizer *_tap;
-    CGPoint _grabCenter;      ///< window center before the drag, screen space
-    CGPoint _panStartScreen;  ///< finger position before the drag, screen space
+    CGAffineTransform _startTransform;
     BOOL _menuOpen;
 }
 
-- (instancetype)initWithHostWindow:(UIWindow *)window {
-    if ((self = [super initWithFrame:CGRectZero])) {
-        _hostWindow = window;
-        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:HFBarAlpha];
-        self.layer.cornerRadius = HFBarHeight / 2.0;
-        self.layer.masksToBounds = YES;
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
         self.userInteractionEnabled = YES;
         self.accessibilityLabel = @"HyperFloat top bar";
+
+        // Visible capsule; the transparent view around it is the enlarged hot zone.
+        _pillView = [[UIView alloc] initWithFrame:CGRectZero];
+        _pillView.userInteractionEnabled = NO;
+        _pillView.backgroundColor = [UIColor colorWithWhite:0.0 alpha:HFBarAlpha];
+        _pillView.layer.cornerRadius = HFBarHeight / 2.0;
+        _pillView.layer.masksToBounds = YES;
+        [self addSubview:_pillView];
 
         _pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         _pan.maximumNumberOfTouches = 1;
@@ -43,29 +44,37 @@ static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
     return self;
 }
 
-- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
-    if (object == _hostWindow && [keyPath isEqualToString:@"bounds"]) {
-        [self layoutForWindowBounds:_hostWindow.bounds];
-    } else {
-        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+/// Lay the bar out inside the card (superview) bounds. Sizes are given in
+/// screen points and inverse-scaled by the card's current scale transform so
+/// the capsule keeps a constant visual size on any window size.
+- (void)layoutForCardBounds:(CGRect)cardBounds {
+    CGFloat wDesign = cardBounds.size.width;
+    CGFloat hDesign = cardBounds.size.height;
+    if (wDesign < 1.0 || hDesign < 1.0) return;
+    UIView *card = self.superview;
+    CGFloat scale = 1.0;
+    if (card) {
+        CGRect scr = [card convertRect:card.bounds toView:nil];
+        if (scr.size.width > 1.0) scale = scr.size.width / wDesign;
     }
+    if (scale < 0.05) scale = 1.0;
+    CGFloat k = 1.0 / scale; // screen pt -> design units
+
+    CGFloat w = wDesign;
+    CGFloat pillW = MAX(HFBarMinWidth * k, w * HFBarWidthFraction);
+    pillW = MIN(pillW, MAX(HFBarMinWidth * k, w - 24.0 * k));
+    CGFloat barH = HFBarHeight * k;
+    CGFloat inset = HFBarTopInset * k;
+    CGFloat hitW = MIN(w, pillW + 2.0 * HFBarHitOutsetX * k);
+    CGFloat hitH = MIN(hDesign, MAX(HFBarHitMinHeight * k, barH + 2.0 * inset + 8.0 * k));
+
+    self.frame = CGRectMake(cardBounds.origin.x + (w - hitW) / 2.0, cardBounds.origin.y, hitW, hitH);
+    _pillView.frame = CGRectMake((hitW - pillW) / 2.0, inset, pillW, barH);
+    _pillView.layer.cornerRadius = barH / 2.0;
 }
 
-- (void)layoutForWindowBounds:(CGRect)bounds {
-    CGFloat w = bounds.size.width;
-    CGFloat pillW = MAX(HFBarMinWidth, w * HFBarWidthFraction);
-    pillW = MIN(pillW, MAX(HFBarMinWidth, w - 24.0));
-    CGFloat x = bounds.origin.x + (w - pillW) / 2.0;
-    CGFloat y = bounds.origin.y + HFBarTopInset;
-    self.frame = CGRectMake(x, y, pillW, HFBarHeight);
-    self.layer.cornerRadius = HFBarHeight / 2.0;
-}
-
-/// The touch target is much larger than the visible pill: padded
-/// horizontally and vertically so it is easy to grab without looking.
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    CGFloat extraH = MAX(0.0, (HFBarHitMinHeight - self.bounds.size.height) / 2.0);
-    return CGRectContainsPoint(CGRectInset(self.bounds, -HFBarHitOutsetX, -extraH), point);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6.0, -4.0), point);
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -73,28 +82,24 @@ static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
     return [self pointInside:point withEvent:event] ? self : nil;
 }
 
-#pragma mark - Drag
+#pragma mark - Drag (move the card via its transform, keeping Auto Layout intact)
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
-    UIWindow *win = _hostWindow;
-    if (!win) return;
+    UIView *card = self.cardView;
+    if (!card) return;
     if (pan.state == UIGestureRecognizerStateBegan) {
-        _grabCenter = win.center;
-        _panStartScreen = HFConvertToScreen(win, [pan locationInView:win]);
-        [self.superview bringSubviewToFront:self];
+        _startTransform = card.transform;
     } else if (pan.state == UIGestureRecognizerStateChanged) {
-        // Screen-space delta, so moving the window does not alter the input.
-        CGPoint now = HFConvertToScreen(win, [pan locationInView:win]);
-        CGPoint c = CGPointMake(_grabCenter.x + (now.x - _panStartScreen.x),
-                                _grabCenter.y + (now.y - _panStartScreen.y));
-        CGFloat halfBar = MAX(HFBarMinWidth / 2.0, win.bounds.size.width * HFBarWidthFraction / 2.0);
-        CGRect host = win.superview ? win.superview.bounds : UIScreen.mainScreen.bounds;
-        c.x = MAX(host.origin.x + halfBar, MIN(CGRectGetMaxX(host) - halfBar, c.x));
-        c.y = MAX(host.origin.y + HFBarTopInset + HFBarHeight, MIN(CGRectGetMaxY(host), c.y));
-        win.center = c;
+        CGFloat sx = sqrt(_startTransform.a * _startTransform.a + _startTransform.c * _startTransform.c);
+        CGFloat sy = sqrt(_startTransform.b * _startTransform.b + _startTransform.d * _startTransform.d);
+        if (sx < 0.05) sx = 1.0;
+        if (sy < 0.05) sy = 1.0;
+        CGPoint tv = [pan translationInView:nil]; // screen-space delta
+        // CGAffineTransformTranslate multiplies the offset by the existing
+        // linear part, so divide by the card's scale to get screen-true motion.
+        card.transform = CGAffineTransformTranslate(_startTransform, tv.x / sx, tv.y / sy);
     } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        HFLog(@"HBAR drag end win.center=%.0f,%.0f win.frame=%@", win.center.x, win.center.y, NSStringFromCGRect(win.frame));
-        [self layoutForWindowBounds:win.bounds];
+        HFLog(@"HBAR drag end tx=%.0f ty=%.0f", card.transform.tx, card.transform.ty);
     }
 }
 
@@ -107,79 +112,61 @@ static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
 
 - (id)firstResponderRespondingTo:(SEL)selector {
     if (_actionTarget && [_actionTarget respondsToSelector:selector]) return _actionTarget;
-    UIResponder *start = _hostWindow ? _hostWindow.nextResponder : nil;
+    UIResponder *start = self.window ? self.window.nextResponder : nil;
     for (UIResponder *r = start; r; r = r.nextResponder) {
         if ([r respondsToSelector:selector]) return r;
     }
-    // Also try the hosted root controller, if any.
-    UIViewController *root = _hostWindow.rootViewController;
-    if ([root respondsToSelector:selector]) return root;
     return nil;
 }
 
 - (void)menuTapped:(UIButton *)sender {
     NSString *title = [sender titleForState:UIControlStateNormal] ?: @"";
-    HFLog(@"[HF] menu tapped: %@", title);
+    HFLog(@"menu tapped: %@", title);
     [self dismissMenu];
-    if ([title isEqualToString:@"关闭"]) {
-        id target = [self firstResponderRespondingTo:NSSelectorFromString(@"close:")];
-        HFLog(@"[HF] close target=%@", NSStringFromClass([target class]));
-        if (target) {
+    if ([title isEqualToString:@"全屏"]) {
+        HFLog(@"fullscreen: not wired yet");
+        return;
+    }
+    SEL sel = [title isEqualToString:@"关闭"] ? NSSelectorFromString(@"close:") : NSSelectorFromString(@"minus:");
+    id target = [self firstResponderRespondingTo:sel];
+    if (target) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            [target performSelector:NSSelectorFromString(@"close:") withObject:nil];
+        [target performSelector:sel withObject:nil];
 #pragma clang diagnostic pop
-        }
-    } else if ([title isEqualToString:@"最小化"]) {
-        id target = [self firstResponderRespondingTo:NSSelectorFromString(@"minus:")];
-        HFLog(@"[HF] minus target=%@", NSStringFromClass([target class]));
-        if (target) {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-            [target performSelector:NSSelectorFromString(@"minus:") withObject:nil];
-#pragma clang diagnostic pop
-        }
-    } else if ([title isEqualToString:@"全屏"]) {
-        HFLog(@"[HF] fullscreen: selector not located in v0.1");
-        // TODO(v0.2): call the verified maximize/full-screen implementation.
+    } else {
+        HFLog(@"menu %@: no target for %@", title, NSStringFromSelector(sel));
     }
 }
 
-- (void)outsideTapped:(UITapGestureRecognizer *)g {
-    [self dismissMenu];
-}
+- (void)outsideTapped:(UITapGestureRecognizer *)g { [self dismissMenu]; }
 
 - (void)showMenu {
-    UIWindow *win = _hostWindow;
+    UIWindow *win = self.window;
     if (!win) return;
     [self dismissMenu];
     _menuOpen = YES;
 
     UIView *shade = [[UIView alloc] initWithFrame:win.bounds];
-    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.16];
+    shade.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.10];
     shade.tag = kHFMenuShadeTag;
-    UITapGestureRecognizer *outside = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(outsideTapped:)];
-    [shade addGestureRecognizer:outside];
+    shade.userInteractionEnabled = YES;
+    [shade addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(outsideTapped:)]];
     [win addSubview:shade];
 
-    const CGFloat menuW = 92.0;
-    const CGFloat rowH = 30.0;
-    const CGFloat gap = 4.0;
-    const CGFloat pad = 4.0;
+    const CGFloat menuW = 96.0, rowH = 32.0, gap = 4.0, pad = 4.0;
     NSArray<NSString *> *titles = @[@"关闭", @"最小化", @"全屏"];
-
     UIView *panel = [[UIView alloc] initWithFrame:CGRectZero];
     panel.tag = kHFMenuPanelTag;
-    panel.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
-    panel.layer.cornerRadius = 10;
+    panel.backgroundColor = [UIColor colorWithWhite:0.10 alpha:0.94];
+    panel.layer.cornerRadius = 11;
     panel.layer.masksToBounds = YES;
-
     CGFloat y = pad;
     for (NSString *title in titles) {
         UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
         [b setTitle:title forState:UIControlStateNormal];
         [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
         b.frame = CGRectMake(pad, y, menuW - pad * 2.0, rowH);
         b.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [b addTarget:self action:@selector(menuTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -187,21 +174,29 @@ static inline CGPoint HFConvertToScreen(UIWindow *win, CGPoint p) {
         y += rowH + gap;
     }
     CGFloat panelH = y - gap + pad;
-    CGFloat x = win.bounds.origin.x + (win.bounds.size.width - menuW) / 2.0;
-    x = MAX(win.bounds.origin.x + 6.0, x);
-    CGFloat top = win.bounds.origin.y + HFBarTopInset + HFBarHeight + 6.0;
-    panel.frame = CGRectMake(x, top, menuW, panelH);
+    // Put the menu under the capsule, in window coordinates.
+    CGRect barInWindow = [self.superview convertRect:self.frame toView:win];
+    CGFloat px = barInWindow.origin.x + (barInWindow.size.width - menuW) / 2.0;
+    px = MAX(6.0, MIN(px, win.bounds.size.width - menuW - 6.0));
+    CGFloat py = barInWindow.origin.y + barInWindow.size.height;
+    py = MIN(py, win.bounds.size.height - panelH - 6.0);
+    panel.frame = CGRectMake(px, py, menuW, panelH);
     [win addSubview:panel];
-    [win bringSubviewToFront:self];
+    [win bringSubviewToFront:panel];
 }
 
 - (void)dismissMenu {
     _menuOpen = NO;
-    UIWindow *win = _hostWindow;
+    UIWindow *win = self.window;
     if (!win) return;
     for (UIView *v in [win.subviews copy]) {
         if (v.tag == kHFMenuPanelTag || v.tag == kHFMenuShadeTag) [v removeFromSuperview];
     }
+}
+
+- (void)removeFromSuperview {
+    [self dismissMenu];
+    [super removeFromSuperview];
 }
 
 @end
