@@ -1,7 +1,7 @@
 #import "HFLog.h"
 #import <UIKit/UIKit.h>
 
-#define HF_OVERLAY_MAX_LINES 9
+#define HF_OVERLAY_MAX_LINES 26
 #define HF_OVERLAY_TAG 0x48464C47
 
 static NSMutableArray<NSString *> *gLines;
@@ -41,7 +41,7 @@ static void HFLogOverlayEnsureMain(void) {
 
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
     label.numberOfLines = 0;
-    label.font = [UIFont monospacedSystemFontOfSize:9 weight:UIFontWeightMedium];
+    label.font = [UIFont monospacedSystemFontOfSize:8.0 weight:UIFontWeightMedium];
     label.textColor = [UIColor colorWithRed:0.55 green:1.0 blue:0.65 alpha:1.0];
     label.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.62];
     label.layer.cornerRadius = 6;
