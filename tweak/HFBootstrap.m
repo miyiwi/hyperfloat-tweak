@@ -316,7 +316,7 @@ static void hf_updateAppTouchViewFor(id self, SEL _cmd, id arg) {
     static __weak id lastArg;
     if (arg && arg != lastArg) {
         lastArg = arg;
-        HFLog(@"updateTouch arg=%@ hud=%p", NSStringFromClass([arg class]), (void *)self);
+        HFLog(@"updateTouch arg=%@ hud=%p", NSStringFromClass([arg class]), (__bridge void *)self);
     }
     HFRefreshAll();
 }
