@@ -85,6 +85,9 @@ static void hf_dismissAnimation(id self, SEL _cmd, id completion) {
 typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
 static HFHookRec gHooks[48];
 static int gHookCount;
+static IMP HFOrig(id obj, SEL sel);
+static id HFVal(id obj, NSString *key);
+static CGRect HFScreenRect(UIView *v);
 
 /// Add or replace `selName` on `cls` only. Inherited methods are overridden on
 /// `cls` via class_addMethod; the superclass is never modified.
