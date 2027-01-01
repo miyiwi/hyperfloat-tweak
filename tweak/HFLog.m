@@ -1,7 +1,7 @@
 #import "HFLog.h"
 #import <UIKit/UIKit.h>
 
-#define HF_OVERLAY_MAX_LINES 18
+#define HF_OVERLAY_MAX_LINES 22
 #define HF_OVERLAY_TAG 0x48464C47
 
 static NSMutableArray<NSString *> *gLines;
