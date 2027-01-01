@@ -9,6 +9,8 @@
     BOOL _dragging;
 }
 
+@synthesize targetView = _targetView;
+
 - (instancetype)initWithTargetView:(UIView *)target {
     if ((self = [super initWithFrame:CGRectZero])) {
         _targetView = target;
