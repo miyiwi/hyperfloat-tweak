@@ -89,10 +89,6 @@ static void hf_dismissAnimation(id self, SEL _cmd, id completion) {
     HFDumpState("dismissAnimation");
 }
 
-typedef struct { Class cls; SEL sel; IMP orig; BOOL own; } HFHookRec;
-static HFHookRec gHooks[48];
-static int gHookCount;
-
 /// Add or replace `selName` on `cls` only. Inherited methods are overridden on
 /// `cls` via class_addMethod; the superclass is never modified.
 static void HFHook(Class cls, const char *selName, IMP replacement) {
