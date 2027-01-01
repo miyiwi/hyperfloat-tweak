@@ -157,42 +157,54 @@ static HFEntry *HFEntryForHud(UIViewController *hud) {
     return e;
 }
 
-static void HFRefreshEntry(HFEntry *e) {
-    UIViewController *hud = e.hud;
-    if (!hud) return;
-
-    // hudView: inner scaled card container; presentationView lives inside it.
-    UIView *hv = e.hudView;
-    if (!hv) {
-        id raw = HFVal(hud, @"hudView");
-        if ([raw isKindOfClass:UIView.class]) { hv = raw; e.hudView = hv; }
+static void HFCollectShown(UIView *v, int depth, UIView **best, CGFloat *bestArea) {
+    if (!v || depth > 3) return;
+    if (HFIsShown(v)) {
+        CGRect r = HFScreenRect(v);
+        CGFloat area = r.size.width * r.size.height;
+        if (area > *bestArea) { *bestArea = area; *best = v; }
     }
+    for (UIView *s in v.subviews) HFCollectShown(s, depth + 1, best, bestArea);
+}
+
+/// Find the view that visibly represents one floating card.
+/// Disassembly of -[HudViewController moveApplicationModelToHudViewController:...]
+/// shows: presentationView is added as a subview of hudView and transformed by
+/// appScaleFor:.  So: prefer model.presentationView (its convertRect includes
+/// the scale transform).  Fall back to the largest visible view inside the
+/// HUD's view tree (hud.view / hudView descendants), which finds the scaled
+/// card canvas even before appModel is bound.
+static UIView *HFResolveAnchor(HFEntry *e, BOOL log) {
+    UIViewController *hud = e.hud;
     UIView *pv = nil;
     id model = HFVal(hud, @"appModel");
     if (model) {
         id raw = HFVal(model, @"presentationView");
+        if (![raw isKindOfClass:UIView.class]) @try { raw = [model valueForKey:@"_presentationView"]; } @catch (NSException *ex) {}
         if ([raw isKindOfClass:UIView.class]) pv = raw;
+        if (log) HFLog(@"  model=%@ pv=%@", NSStringFromClass([model class]), pv ? NSStringFromClass(pv.class) : @"nil");
     }
     e.pv = pv;
+    if (pv && HFIsShown(pv)) return pv;
 
-    // Anchor = hudView (the card canvas). pv is drawn inside it at a scaled
-    // transform; its screen rect equals hudView's rect when laid out.
-    UIView *anchor = hv ?: pv;
+    UIView *best = nil; CGFloat bestArea = 0;
+    HFCollectShown(hud.view, 0, &best, &bestArea);
+    if (best && log) HFLog(@"  anchor by scan=%@", NSStringFromClass(best.class));
+    return best;
+}
+
+static void HFRefreshEntry(HFEntry *e) {
+    UIViewController *hud = e.hud;
+    if (!hud) return;
+    BOOL firstTime = !e.logged;
+    if (firstTime) e.logged = YES;
+    UIView *anchor = HFResolveAnchor(e, firstTime && gChrome != nil);
     HFChromeWindow *cw = gChrome;
-    BOOL vis = (cw != nil) && HFIsShown(anchor);
-
-    if (!e.logged) {
-        e.logged = YES;
-        HFLog(@"HUD %p hudView=%@ pv=%@", hud, hv ? NSStringFromClass(hv.class) : @"nil", pv ? NSStringFromClass(pv.class) : @"nil");
-        if (hv) {
-            CGRect r = HFScreenRect(hv);
-            HFLog(@"  hv f=%.0f,%.0f %.0fx%.0f scr=%.0f,%.0f %.0fx%.0f a=%.2f h=%d win=%d", hv.frame.origin.x, hv.frame.origin.y, hv.frame.size.width, hv.frame.size.height, r.origin.x, r.origin.y, r.size.width, r.size.height, hv.alpha, hv.hidden, hv.window != nil);
-            if (!gDumped) { gDumped = YES; HFLog(@"  hv.super=%@ hud.view=%@", NSStringFromClass(hv.superview.class), NSStringFromClass(hud.view.class)); }
-        }
-    }
+    BOOL vis = (anchor != nil) && (cw != nil) && HFIsShown(anchor);
 
     if (vis) {
         CGRect rect = HFScreenRect(anchor);
+        if (firstTime) HFLog(@"HUD %p anchor=%@ r=%.0f,%.0f %.0fx%.0f", hud, NSStringFromClass(anchor.class), rect.origin.x, rect.origin.y, rect.size.width, rect.size.height);
         if (!e.bar) {
             e.bar = [[HFTopBar alloc] initWithHostWindow:anchor.window];
             [cw addSubview:e.bar];
